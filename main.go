@@ -33,6 +33,7 @@ import (
 	"github.com/meridian-observability/meridian/internal/alert"
 	"github.com/meridian-observability/meridian/internal/auth"
 	"github.com/meridian-observability/meridian/internal/config"
+	"github.com/meridian-observability/meridian/internal/incident"
 	"github.com/meridian-observability/meridian/internal/netguard"
 	"github.com/meridian-observability/meridian/internal/probe"
 )
@@ -169,6 +170,36 @@ func (s pgAlertStore) SetRuleWebhook(ctx context.Context, id uuid.UUID, webhook 
 	return err
 }
 
+// pgIncidentStore implements incident.Store on PostgreSQL.
+type pgIncidentStore struct{ pg *pgxpool.Pool }
+
+func (s pgIncidentStore) RecentDeployment(ctx context.Context, targetID uuid.UUID) (incident.Deployment, error) {
+	var d incident.Deployment
+	err := s.pg.QueryRow(ctx, `SELECT id,deployed_at FROM deployment_events WHERE target_id=$1 AND deployed_at <= now() AND deployed_at >= now() - interval '30 minutes' ORDER BY deployed_at DESC LIMIT 1`, targetID).Scan(&d.ID, &d.DeployedAt)
+	return d, err
+}
+
+func (s pgIncidentStore) TouchOpenIncident(ctx context.Context, a incident.Attribution) (int64, error) {
+	tag, err := s.pg.Exec(ctx, `UPDATE incidents SET run_id=$1,attributed_to=$2,nearest_deploy_id=$3,deploy_delta_mins=$4,last_seen_at=now(),failure_count=failure_count+1 WHERE target_id=$5 AND failed_layer=$6 AND status='open'`, a.RunID, a.Class, a.DeployID, a.DeployDeltaMins, a.TargetID, a.Layer)
+	return tag.RowsAffected(), err
+}
+
+func (s pgIncidentStore) LatestOpenIncident(ctx context.Context, targetID uuid.UUID, layer int) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := s.pg.QueryRow(ctx, `SELECT id FROM incidents WHERE target_id=$1 AND failed_layer=$2 AND status='open' ORDER BY last_seen_at DESC LIMIT 1`, targetID, layer).Scan(&id)
+	return id, err
+}
+
+func (s pgIncidentStore) CreateIncident(ctx context.Context, a incident.Attribution) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := s.pg.QueryRow(ctx, `INSERT INTO incidents(target_id,run_id,failed_layer,attributed_to,nearest_deploy_id,deploy_delta_mins,created_at,first_seen_at,last_seen_at,failure_count) VALUES($1,$2,$3,$4,$5,$6,now(),now(),now(),1) RETURNING id`, a.TargetID, a.RunID, a.Layer, a.Class, a.DeployID, a.DeployDeltaMins).Scan(&id)
+	return id, err
+}
+
+func (s pgIncidentStore) ResolveOpenIncidents(ctx context.Context, targetID uuid.UUID, at time.Time) {
+	_, _ = s.pg.Exec(ctx, `UPDATE incidents SET status='resolved',resolved_at=$1,last_seen_at=$1 WHERE target_id=$2 AND status IN ('open','acknowledged')`, at, targetID)
+}
+
 type App struct {
 	pg               *pgxpool.Pool
 	configs          *mongo.Collection
@@ -182,6 +213,7 @@ type App struct {
 	alerts           *alert.Dispatcher
 	webhooks         alert.WebhookCipher
 	mailer           *alert.Mailer
+	incidents        *incident.Service
 	retentionMu      sync.RWMutex
 	lastRetentionAt  time.Time
 	lastRetentionErr string
@@ -316,6 +348,7 @@ func main() {
 	app.webhooks = alert.NewWebhookCipher(cfg.AlertWebhookEncryptionKey)
 	app.mailer = alert.NewMailer(alert.SMTPConfig{Host: cfg.SMTPHost, Port: cfg.SMTPPort, Username: cfg.SMTPUsername, Password: cfg.SMTPPassword, From: cfg.SMTPFrom})
 	app.alerts = alert.NewDispatcher(pgAlertStore{pg}, app.client, app.webhooks, app.mailer)
+	app.incidents = incident.NewService(pgIncidentStore{pg}, app.alerts)
 	if err := app.alerts.EncryptPlaintextWebhooks(ctx); err != nil {
 		panic(err)
 	}
@@ -986,14 +1019,12 @@ func (a *App) agentRun(c *gin.Context) {
 	if in.OverallStatus == "fail" {
 		for _, result := range in.Results {
 			if result.Status == "fail" {
-				if incidentID, _, err := a.attribute(c, in.TargetID, runID, result.Layer); err == nil {
-					a.alerts.Dispatch(c, incidentID)
-				}
+				_, _, _ = a.incidents.RecordFailure(c, in.TargetID, runID, result.Layer)
 				break
 			}
 		}
 	} else {
-		_, _ = a.pg.Exec(c, `UPDATE incidents SET status='resolved',resolved_at=$1,last_seen_at=$1 WHERE target_id=$2 AND status IN ('open','acknowledged')`, in.FinishedAt, in.TargetID)
+		a.incidents.RecordRecovery(c, in.TargetID, in.FinishedAt)
 	}
 	_, _ = a.pg.Exec(c, `UPDATE agents SET last_seen_at=now() WHERE id=$1`, agentID)
 	c.JSON(201, gin.H{"id": runID})
@@ -1791,9 +1822,8 @@ func (a *App) execute(ctx context.Context, targetID uuid.UUID, trigger string) (
 	if failed {
 		for _, r := range results {
 			if r.Status == "fail" {
-				iid, verdict, e := a.attribute(ctx, targetID, runID, r.Layer)
+				iid, verdict, e := a.incidents.RecordFailure(ctx, targetID, runID, r.Layer)
 				if e == nil {
-					a.alerts.Dispatch(ctx, iid)
 					out.IncidentID = &iid
 					out.Verdict = verdict
 				}
@@ -1801,7 +1831,7 @@ func (a *App) execute(ctx context.Context, targetID uuid.UUID, trigger string) (
 			}
 		}
 	} else {
-		_, _ = a.pg.Exec(ctx, `UPDATE incidents SET status='resolved',resolved_at=$1,last_seen_at=$1 WHERE target_id=$2 AND status IN ('open','acknowledged')`, finished, targetID)
+		a.incidents.RecordRecovery(ctx, targetID, finished)
 	}
 	return out, nil
 }
@@ -1819,33 +1849,6 @@ func (a *App) pauseTarget(c *gin.Context) {
 	a.scheduler.Pause(id)
 	c.JSON(200, t)
 }
-func (a *App) attribute(ctx context.Context, targetID, runID uuid.UUID, layer int) (uuid.UUID, string, error) {
-	classes := map[int]string{1: "network", 2: "auth", 3: "contract", 4: "data"}
-	class := classes[layer]
-	var deployID *uuid.UUID
-	var deployedAt time.Time
-	var id uuid.UUID
-	err := a.pg.QueryRow(ctx, `SELECT id,deployed_at FROM deployment_events WHERE target_id=$1 AND deployed_at <= now() AND deployed_at >= now() - interval '30 minutes' ORDER BY deployed_at DESC LIMIT 1`, targetID).Scan(&id, &deployedAt)
-	delta := 0
-	verdict := fmt.Sprintf("%s failure; no deployment in the last 30 minutes", class)
-	if err == nil {
-		deployID = &id
-		delta = int(time.Since(deployedAt).Minutes())
-		verdict = fmt.Sprintf("%s failure correlated with deployment %s (%d minutes ago)", class, id.String(), delta)
-	}
-	var incidentID uuid.UUID
-	updated, err := a.pg.Exec(ctx, `UPDATE incidents SET run_id=$1,attributed_to=$2,nearest_deploy_id=$3,deploy_delta_mins=$4,last_seen_at=now(),failure_count=failure_count+1 WHERE target_id=$5 AND failed_layer=$6 AND status='open'`, runID, class, deployID, delta, targetID, layer)
-	if err != nil {
-		return uuid.Nil, verdict, err
-	}
-	if updated.RowsAffected() > 0 {
-		err = a.pg.QueryRow(ctx, `SELECT id FROM incidents WHERE target_id=$1 AND failed_layer=$2 AND status='open' ORDER BY last_seen_at DESC LIMIT 1`, targetID, layer).Scan(&incidentID)
-		return incidentID, verdict, err
-	}
-	err = a.pg.QueryRow(ctx, `INSERT INTO incidents(target_id,run_id,failed_layer,attributed_to,nearest_deploy_id,deploy_delta_mins,created_at,first_seen_at,last_seen_at,failure_count) VALUES($1,$2,$3,$4,$5,$6,now(),now(),now(),1) RETURNING id`, targetID, runID, layer, class, deployID, delta).Scan(&incidentID)
-	return incidentID, verdict, err
-}
-
 func (a *App) listRuns(c *gin.Context) {
 	id, ok := parseID(c)
 	if !ok {
