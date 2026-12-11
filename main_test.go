@@ -1,7 +1,6 @@
 package main
 
 import (
-	"strings"
 	"testing"
 	"time"
 
@@ -68,24 +67,5 @@ func TestFillBuckets(t *testing.T) {
 	}
 	if empty := fillBuckets(nil, now); len(empty) != overviewBucketCount {
 		t.Errorf("nil counts should still yield %d buckets", overviewBucketCount)
-	}
-}
-
-func TestAlertWebhookEncryptionAndMasking(t *testing.T) {
-	app := &App{cfg: config.Config{AlertWebhookEncryptionKey: "test-only-key"}}
-	plain := "https://hooks.example.test/services/very-sensitive-token"
-	ciphertext, err := app.encryptAlertWebhook(plain)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ciphertext == plain || !strings.HasPrefix(ciphertext, "enc:v1:") {
-		t.Fatal("webhook was not encrypted")
-	}
-	decoded, err := app.decryptAlertWebhook(ciphertext)
-	if err != nil || decoded != plain {
-		t.Fatalf("decrypt failed: %v, %q", err, decoded)
-	}
-	if hint := alertWebhookHint(plain); hint != "hooks.example.test" {
-		t.Fatalf("unsafe hint: %q", hint)
 	}
 }

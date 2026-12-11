@@ -2,21 +2,16 @@ package main
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"embed"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/smtp"
 	"net/url"
 	"os"
 	"os/signal"
@@ -35,6 +30,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/meridian-observability/meridian/internal/alert"
 	"github.com/meridian-observability/meridian/internal/auth"
 	"github.com/meridian-observability/meridian/internal/config"
 	"github.com/meridian-observability/meridian/internal/netguard"
@@ -114,6 +110,65 @@ func (s pgAuthStore) UseRecoveryCode(ctx context.Context, userID uuid.UUID, code
 	return s.pg.QueryRow(ctx, `UPDATE mfa_recovery_codes SET used_at=now() WHERE user_id=$1 AND code_hash=$2 AND used_at IS NULL RETURNING id`, userID, codeHash).Scan(&id)
 }
 
+// pgAlertStore implements alert.Store on PostgreSQL.
+type pgAlertStore struct{ pg *pgxpool.Pool }
+
+func (s pgAlertStore) IncidentFailureCount(ctx context.Context, incidentID uuid.UUID) (uuid.UUID, int, error) {
+	var targetID uuid.UUID
+	var count int
+	err := s.pg.QueryRow(ctx, `SELECT target_id,failure_count FROM incidents WHERE id=$1`, incidentID).Scan(&targetID, &count)
+	return targetID, count, err
+}
+
+func (s pgAlertStore) RulesForFailure(ctx context.Context, targetID uuid.UUID, count int) ([]alert.Rule, error) {
+	rows, err := s.pg.Query(ctx, `SELECT id,name,webhook_url,email_to FROM alert_rules WHERE target_id=$1 AND enabled=true AND min_failure_count=$2`, targetID, count)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []alert.Rule
+	for rows.Next() {
+		var r alert.Rule
+		if rows.Scan(&r.ID, &r.Name, &r.Webhook, &r.EmailTo) != nil {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (s pgAlertStore) Rule(ctx context.Context, id uuid.UUID) (alert.Rule, error) {
+	r := alert.Rule{ID: id}
+	err := s.pg.QueryRow(ctx, `SELECT name,webhook_url,email_to FROM alert_rules WHERE id=$1`, id).Scan(&r.Name, &r.Webhook, &r.EmailTo)
+	return r, err
+}
+
+func (s pgAlertStore) RecordDelivery(ctx context.Context, d alert.Delivery) {
+	_, _ = s.pg.Exec(ctx, `INSERT INTO alert_deliveries(rule_id,incident_id,channel,status,attempt,response_status,error_message) VALUES($1,$2,$3,$4,$5,NULLIF($6,0),NULLIF($7,''))`, d.RuleID, d.IncidentID, d.Channel, d.Status, d.Attempt, d.ResponseStatus, d.Message)
+}
+
+func (s pgAlertStore) PlaintextWebhookRules(ctx context.Context) ([]alert.Rule, error) {
+	rows, err := s.pg.Query(ctx, `SELECT id,webhook_url FROM alert_rules WHERE webhook_url NOT LIKE 'enc:v1:%'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []alert.Rule
+	for rows.Next() {
+		var r alert.Rule
+		if err := rows.Scan(&r.ID, &r.Webhook); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s pgAlertStore) SetRuleWebhook(ctx context.Context, id uuid.UUID, webhook string) error {
+	_, err := s.pg.Exec(ctx, `UPDATE alert_rules SET webhook_url=$1 WHERE id=$2`, webhook, id)
+	return err
+}
+
 type App struct {
 	pg               *pgxpool.Pool
 	configs          *mongo.Collection
@@ -124,99 +179,12 @@ type App struct {
 	engine           *probe.Engine
 	authn            *auth.Service
 	oidc             *auth.OIDC
+	alerts           *alert.Dispatcher
+	webhooks         alert.WebhookCipher
+	mailer           *alert.Mailer
 	retentionMu      sync.RWMutex
 	lastRetentionAt  time.Time
 	lastRetentionErr string
-}
-
-// Alert webhook URLs often contain an unrevocable delivery token. They are
-// encrypted before persistence and never returned by the management API.
-func (a *App) alertEncryptionKey() ([]byte, error) {
-	if strings.TrimSpace(a.cfg.AlertWebhookEncryptionKey) == "" {
-		return nil, errors.New("ALERT_WEBHOOK_ENCRYPTION_KEY is not configured")
-	}
-	sum := sha256.Sum256([]byte(a.cfg.AlertWebhookEncryptionKey))
-	return sum[:], nil
-}
-
-func (a *App) encryptAlertWebhook(value string) (string, error) {
-	key, err := a.alertEncryptionKey()
-	if err != nil {
-		return "", err
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", err
-	}
-	return "enc:v1:" + base64.RawStdEncoding.EncodeToString(gcm.Seal(nonce, nonce, []byte(value), nil)), nil
-}
-
-func (a *App) decryptAlertWebhook(value string) (string, error) {
-	if !strings.HasPrefix(value, "enc:v1:") {
-		return value, nil
-	} // Legacy rules remain deliverable but stay masked.
-	key, err := a.alertEncryptionKey()
-	if err != nil {
-		return "", err
-	}
-	payload, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(value, "enc:v1:"))
-	if err != nil {
-		return "", errors.New("invalid encrypted alert webhook")
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-	if len(payload) < gcm.NonceSize() {
-		return "", errors.New("invalid encrypted alert webhook")
-	}
-	plain, err := gcm.Open(nil, payload[:gcm.NonceSize()], payload[gcm.NonceSize():], nil)
-	if err != nil {
-		return "", errors.New("could not decrypt alert webhook")
-	}
-	return string(plain), nil
-}
-
-func alertWebhookHint(value string) string {
-	if parsed, err := url.Parse(value); err == nil && parsed.Hostname() != "" {
-		return parsed.Hostname()
-	}
-	return "configured"
-}
-
-func (a *App) encryptLegacyAlertWebhooks(ctx context.Context) error {
-	rows, err := a.pg.Query(ctx, `SELECT id,webhook_url FROM alert_rules WHERE webhook_url NOT LIKE 'enc:v1:%'`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id uuid.UUID
-		var webhook string
-		if err := rows.Scan(&id, &webhook); err != nil {
-			return err
-		}
-		encrypted, err := a.encryptAlertWebhook(webhook)
-		if err != nil {
-			return fmt.Errorf("encrypt legacy alert webhook: %w", err)
-		}
-		if _, err := a.pg.Exec(ctx, `UPDATE alert_rules SET webhook_url=$1 WHERE id=$2`, encrypted, id); err != nil {
-			return err
-		}
-	}
-	return rows.Err()
 }
 
 type scheduledJob struct {
@@ -345,7 +313,10 @@ func main() {
 	app.engine = probe.NewEngine(app.client, pgBaselines{pg})
 	app.authn = auth.NewService(pgAuthStore{pg}, auth.NewSigner(cfg.JWTSecret), cfg.MFAEncryptionKey, cfg.SessionHours)
 	app.oidc = auth.NewOIDC(auth.OIDCConfig{AuthURL: cfg.OIDCAuthURL, TokenURL: cfg.OIDCTokenURL, UserInfoURL: cfg.OIDCUserInfoURL, ClientID: cfg.OIDCClientID, ClientSecret: cfg.OIDCClientSecret, RedirectURL: cfg.OIDCRedirectURL}, app.client)
-	if err := app.encryptLegacyAlertWebhooks(ctx); err != nil {
+	app.webhooks = alert.NewWebhookCipher(cfg.AlertWebhookEncryptionKey)
+	app.mailer = alert.NewMailer(alert.SMTPConfig{Host: cfg.SMTPHost, Port: cfg.SMTPPort, Username: cfg.SMTPUsername, Password: cfg.SMTPPassword, From: cfg.SMTPFrom})
+	app.alerts = alert.NewDispatcher(pgAlertStore{pg}, app.client, app.webhooks, app.mailer)
+	if err := app.alerts.EncryptPlaintextWebhooks(ctx); err != nil {
 		panic(err)
 	}
 	app.scheduler = NewScheduler(app, ctx)
@@ -1016,7 +987,7 @@ func (a *App) agentRun(c *gin.Context) {
 		for _, result := range in.Results {
 			if result.Status == "fail" {
 				if incidentID, _, err := a.attribute(c, in.TargetID, runID, result.Layer); err == nil {
-					a.dispatchAlerts(c, incidentID)
+					a.alerts.Dispatch(c, incidentID)
 				}
 				break
 			}
@@ -1416,18 +1387,6 @@ func (a *App) mfaDisable(c *gin.Context) {
 	c.JSON(200, gin.H{"status": "MFA disabled"})
 }
 
-func (a *App) sendEmail(to []string, subject, body string) error {
-	if a.cfg.SMTPHost == "" || a.cfg.SMTPFrom == "" {
-		return errors.New("SMTP is not configured")
-	}
-	message := fmt.Sprintf("To: %s\r\nFrom: %s\r\nSubject: %s\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s", strings.Join(to, ","), a.cfg.SMTPFrom, subject, body)
-	var auth smtp.Auth
-	if a.cfg.SMTPUsername != "" {
-		auth = smtp.PlainAuth("", a.cfg.SMTPUsername, a.cfg.SMTPPassword, a.cfg.SMTPHost)
-	}
-	return smtp.SendMail(net.JoinHostPort(a.cfg.SMTPHost, a.cfg.SMTPPort), auth, a.cfg.SMTPFrom, to, []byte(message))
-}
-
 func (a *App) requestPasswordReset(c *gin.Context) {
 	var in struct {
 		Email string `json:"email"`
@@ -1436,7 +1395,7 @@ func (a *App) requestPasswordReset(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "email is required"})
 		return
 	}
-	if a.cfg.SMTPHost == "" || a.cfg.SMTPFrom == "" {
+	if !a.mailer.Configured() {
 		c.JSON(503, gin.H{"error": "password reset email is not configured"})
 		return
 	}
@@ -1456,7 +1415,7 @@ func (a *App) requestPasswordReset(c *gin.Context) {
 			return
 		}
 		resetURL := a.cfg.DashboardURL + "/?reset_token=" + url.QueryEscape(plain)
-		if err = a.sendEmail([]string{email}, "Meridian password reset", "A password reset was requested for your Meridian account.\n\nSet a new password within 30 minutes:\n"+resetURL+"\n\nIf you did not request this, you can ignore this email."); err != nil {
+		if err = a.mailer.Send([]string{email}, "Meridian password reset", "A password reset was requested for your Meridian account.\n\nSet a new password within 30 minutes:\n"+resetURL+"\n\nIf you did not request this, you can ignore this email."); err != nil {
 			c.JSON(502, gin.H{"error": "could not deliver password reset email"})
 			return
 		}
@@ -1834,7 +1793,7 @@ func (a *App) execute(ctx context.Context, targetID uuid.UUID, trigger string) (
 			if r.Status == "fail" {
 				iid, verdict, e := a.attribute(ctx, targetID, runID, r.Layer)
 				if e == nil {
-					a.dispatchAlerts(ctx, iid)
+					a.alerts.Dispatch(ctx, iid)
 					out.IncidentID = &iid
 					out.Verdict = verdict
 				}
@@ -1953,107 +1912,6 @@ func (a *App) listIncidents(c *gin.Context) {
 	}
 	c.JSON(200, out)
 }
-func (a *App) dispatchAlerts(ctx context.Context, incidentID uuid.UUID) {
-	var targetID uuid.UUID
-	var count int
-	if a.pg.QueryRow(ctx, `SELECT target_id,failure_count FROM incidents WHERE id=$1`, incidentID).Scan(&targetID, &count) != nil {
-		return
-	}
-	rows, err := a.pg.Query(ctx, `SELECT id,name,webhook_url,email_to FROM alert_rules WHERE target_id=$1 AND enabled=true AND min_failure_count=$2`, targetID, count)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var ruleID uuid.UUID
-		var name, webhook string
-		var emailTo *string
-		if rows.Scan(&ruleID, &name, &webhook, &emailTo) != nil {
-			continue
-		}
-		webhook, err = a.decryptAlertWebhook(webhook)
-		if err != nil {
-			continue
-		}
-		message := fmt.Sprintf("Meridian alert: %s has failed %d consecutive times. Open Meridian to investigate.", name, count)
-		body, _ := json.Marshal(gin.H{
-			"text": message, "incident_id": incidentID, "failure_count": count,
-			"@type": "MessageCard", "@context": "https://schema.org/extensions", "summary": message,
-			"themeColor": "E85D75", "title": "Meridian API alert",
-			"sections": []gin.H{{"facts": []gin.H{{"name": "Rule", "value": name}, {"name": "Consecutive failures", "value": strconv.Itoa(count)}, {"name": "Incident", "value": incidentID.String()}}}},
-		})
-		go a.deliverWebhook(context.Background(), ruleID, &incidentID, webhook, body)
-		if emailTo != nil && strings.TrimSpace(*emailTo) != "" {
-			go a.deliverAlertEmail(context.Background(), ruleID, &incidentID, name, count, *emailTo)
-		}
-	}
-}
-func (a *App) recordAlertDelivery(ctx context.Context, ruleID uuid.UUID, incidentID *uuid.UUID, channel, status string, attempt, responseStatus int, message string) {
-	_, _ = a.pg.Exec(ctx, `INSERT INTO alert_deliveries(rule_id,incident_id,channel,status,attempt,response_status,error_message) VALUES($1,$2,$3,$4,$5,NULLIF($6,0),NULLIF($7,''))`, ruleID, incidentID, channel, status, attempt, responseStatus, message)
-}
-func (a *App) deliverWebhook(ctx context.Context, ruleID uuid.UUID, incidentID *uuid.UUID, webhook string, body []byte) {
-	var last string
-	for attempt := 1; attempt <= 3; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhook, strings.NewReader(string(body)))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/json")
-			var resp *http.Response
-			resp, err = a.client.Do(req)
-			status := 0
-			if resp != nil {
-				status = resp.StatusCode
-				resp.Body.Close()
-				if status >= 200 && status < 300 {
-					a.recordAlertDelivery(ctx, ruleID, incidentID, "webhook", "sent", attempt, status, "")
-					return
-				}
-				if err == nil {
-					err = fmt.Errorf("webhook returned HTTP %d", status)
-				}
-			}
-			last = fmt.Sprint(err)
-			a.recordAlertDelivery(ctx, ruleID, incidentID, "webhook", "failed", attempt, status, last)
-		} else {
-			last = err.Error()
-			a.recordAlertDelivery(ctx, ruleID, incidentID, "webhook", "failed", attempt, 0, last)
-		}
-		if attempt < 3 {
-			time.Sleep(time.Duration(attempt*2) * time.Second)
-		}
-	}
-}
-func (a *App) deliverAlertEmail(ctx context.Context, ruleID uuid.UUID, incidentID *uuid.UUID, rule string, count int, recipients string) {
-	if a.cfg.SMTPHost == "" || a.cfg.SMTPFrom == "" {
-		a.recordAlertDelivery(ctx, ruleID, incidentID, "email", "failed", 1, 0, "SMTP is not configured")
-		return
-	}
-	to := strings.Split(recipients, ",")
-	for i := range to {
-		to[i] = strings.TrimSpace(to[i])
-	}
-	incidentText := "test delivery"
-	if incidentID != nil {
-		incidentText = incidentID.String()
-	}
-	message := fmt.Sprintf("To: %s\r\nFrom: %s\r\nSubject: Meridian API alert: %s\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s has failed %d consecutive times. Incident: %s\r\n", strings.Join(to, ","), a.cfg.SMTPFrom, rule, rule, count, incidentText)
-	var auth smtp.Auth
-	if a.cfg.SMTPUsername != "" {
-		auth = smtp.PlainAuth("", a.cfg.SMTPUsername, a.cfg.SMTPPassword, a.cfg.SMTPHost)
-	}
-	var last string
-	for attempt := 1; attempt <= 3; attempt++ {
-		err := smtp.SendMail(net.JoinHostPort(a.cfg.SMTPHost, a.cfg.SMTPPort), auth, a.cfg.SMTPFrom, to, []byte(message))
-		if err == nil {
-			a.recordAlertDelivery(ctx, ruleID, incidentID, "email", "sent", attempt, 0, "")
-			return
-		}
-		last = err.Error()
-		a.recordAlertDelivery(ctx, ruleID, incidentID, "email", "failed", attempt, 0, last)
-		if attempt < 3 {
-			time.Sleep(time.Duration(attempt*2) * time.Second)
-		}
-	}
-}
 func (a *App) acknowledgeIncident(c *gin.Context) {
 	id, ok := parseID(c)
 	if !ok {
@@ -2122,8 +1980,8 @@ func (a *App) listAlertRules(c *gin.Context) {
 		var created time.Time
 		_ = rows.Scan(&id, &targetID, &name, &threshold, &webhook, &emailTo, &enabled, &created)
 		hint := "configured"
-		if plain, err := a.decryptAlertWebhook(webhook); err == nil {
-			hint = alertWebhookHint(plain)
+		if plain, err := a.webhooks.Decrypt(webhook); err == nil {
+			hint = alert.Hint(plain)
 		}
 		out = append(out, gin.H{"id": id, "target_id": targetID, "name": name, "min_failure_count": threshold, "webhook_configured": webhook != "", "webhook_hint": hint, "email_to": emailTo, "enabled": enabled, "created_at": created})
 	}
@@ -2160,24 +2018,14 @@ func (a *App) testAlertRule(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var name, webhook string
-	var emailTo *string
-	if a.pg.QueryRow(c, `SELECT name,webhook_url,email_to FROM alert_rules WHERE id=$1`, ruleID).Scan(&name, &webhook, &emailTo) != nil {
-		c.JSON(404, gin.H{"error": "alert rule not found"})
-		return
+	switch err := a.alerts.SendTest(c, ruleID); err {
+	case nil:
+		c.JSON(202, gin.H{"status": "test delivery queued"})
+	case alert.ErrRuleNotFound:
+		c.JSON(404, gin.H{"error": err.Error()})
+	default:
+		c.JSON(500, gin.H{"error": err.Error()})
 	}
-	plain, err := a.decryptAlertWebhook(webhook)
-	if err != nil {
-		c.JSON(500, gin.H{"error": "could not prepare webhook"})
-		return
-	}
-	message := "Meridian test alert: " + name + ". Delivery configuration is being checked."
-	body, _ := json.Marshal(gin.H{"text": message, "@type": "MessageCard", "@context": "https://schema.org/extensions", "summary": message, "themeColor": "3B82F6", "title": "Meridian test alert"})
-	go a.deliverWebhook(context.Background(), ruleID, nil, plain, body)
-	if emailTo != nil && strings.TrimSpace(*emailTo) != "" {
-		go a.deliverAlertEmail(context.Background(), ruleID, nil, name, 0, *emailTo)
-	}
-	c.JSON(202, gin.H{"status": "test delivery queued"})
 }
 
 // targetWindowStats is one target's probe totals over a trailing window.
@@ -2526,7 +2374,7 @@ func (a *App) createAlertRule(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "webhook_url is blocked by outbound security policy: " + err.Error()})
 		return
 	}
-	encryptedWebhook, err := a.encryptAlertWebhook(in.WebhookURL)
+	encryptedWebhook, err := a.webhooks.Encrypt(in.WebhookURL)
 	if err != nil {
 		c.JSON(503, gin.H{"error": "secure alert storage is unavailable; configure ALERT_WEBHOOK_ENCRYPTION_KEY"})
 		return

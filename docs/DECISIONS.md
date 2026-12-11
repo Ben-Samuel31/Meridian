@@ -63,3 +63,20 @@ dashboard already expects.
 
 Note: one ordering detail was kept on purpose. `oidcLogin` sets the state
 cookie before it parses `OIDC_AUTH_URL`, exactly as before.
+
+## D6. SMTP mail lives in `internal/alert` as `alert.Mailer`
+
+Password-reset email and alert email used two copies of the same SMTP code
+that built byte-for-byte the same message format. Both now use
+`alert.Mailer`. It sits in the alert package because alerts are its main
+user. The password-reset handler only needs `Configured()` and `Send()`. A
+separate `notify` package would have been one more package for about 30 lines.
+
+## D7. Legacy webhook encryption reads all rows, then updates
+
+At startup, plain-text webhooks are re-encrypted. The old code updated each
+row while still iterating the query; the dispatcher now loads the list and
+then updates it. The result is identical. The only difference is on a failure
+part-way through: before, some rows might already be updated when the server
+panicked. Now none are. Either way the server refuses to start without
+`ALERT_WEBHOOK_ENCRYPTION_KEY`, as before.
