@@ -6,10 +6,8 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha1"
 	"crypto/sha256"
 	"embed"
-	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -29,7 +27,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -38,6 +35,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/meridian-observability/meridian/internal/auth"
 	"github.com/meridian-observability/meridian/internal/config"
 	"github.com/meridian-observability/meridian/internal/netguard"
 	"github.com/meridian-observability/meridian/internal/probe"
@@ -71,6 +69,51 @@ func (b pgBaselines) SaveBaseline(ctx context.Context, targetID uuid.UUID, shape
 	return err
 }
 
+// pgAuthStore implements auth.Store on PostgreSQL.
+type pgAuthStore struct{ pg *pgxpool.Pool }
+
+func (s pgAuthStore) ActiveAPIToken(ctx context.Context, hash string) (auth.APIToken, error) {
+	var t auth.APIToken
+	err := s.pg.QueryRow(ctx, `SELECT id,name,target_id,scopes FROM api_tokens WHERE token_hash=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`, hash).Scan(&t.ID, &t.Name, &t.TargetID, &t.Scopes)
+	return t, err
+}
+
+func (s pgAuthStore) TouchAPIToken(ctx context.Context, id uuid.UUID) {
+	_, _ = s.pg.Exec(ctx, `UPDATE api_tokens SET last_used_at=now() WHERE id=$1`, id)
+}
+
+func (s pgAuthStore) ActiveSessionUser(ctx context.Context, sessionID, userID uuid.UUID) (email, role string, err error) {
+	err = s.pg.QueryRow(ctx, `SELECT u.email,u.role FROM user_sessions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.user_id=$2 AND s.revoked_at IS NULL AND s.expires_at>now()`, sessionID, userID).Scan(&email, &role)
+	return email, role, err
+}
+
+func (s pgAuthStore) TouchSession(ctx context.Context, sessionID uuid.UUID) {
+	_, _ = s.pg.Exec(ctx, `UPDATE user_sessions SET last_seen_at=now() WHERE id=$1`, sessionID)
+}
+
+func (s pgAuthStore) CreateSession(ctx context.Context, userID uuid.UUID, expiresAt time.Time) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := s.pg.QueryRow(ctx, `INSERT INTO user_sessions(user_id,expires_at) VALUES($1,$2) RETURNING id`, userID, expiresAt).Scan(&id)
+	return id, err
+}
+
+func (s pgAuthStore) ActiveAgentID(ctx context.Context, keyHash string) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := s.pg.QueryRow(ctx, `SELECT id FROM agents WHERE key_hash=$1 AND revoked_at IS NULL`, keyHash).Scan(&id)
+	return id, err
+}
+
+func (s pgAuthStore) EnabledMFASecret(ctx context.Context, userID uuid.UUID) (string, error) {
+	var encrypted string
+	err := s.pg.QueryRow(ctx, `SELECT mfa_secret FROM users WHERE id=$1 AND mfa_enabled=true`, userID).Scan(&encrypted)
+	return encrypted, err
+}
+
+func (s pgAuthStore) UseRecoveryCode(ctx context.Context, userID uuid.UUID, codeHash string) error {
+	var id uuid.UUID
+	return s.pg.QueryRow(ctx, `UPDATE mfa_recovery_codes SET used_at=now() WHERE user_id=$1 AND code_hash=$2 AND used_at IS NULL RETURNING id`, userID, codeHash).Scan(&id)
+}
+
 type App struct {
 	pg               *pgxpool.Pool
 	configs          *mongo.Collection
@@ -79,6 +122,8 @@ type App struct {
 	mongoClient      *mongo.Client
 	scheduler        *Scheduler
 	engine           *probe.Engine
+	authn            *auth.Service
+	oidc             *auth.OIDC
 	retentionMu      sync.RWMutex
 	lastRetentionAt  time.Time
 	lastRetentionErr string
@@ -142,77 +187,6 @@ func (a *App) decryptAlertWebhook(value string) (string, error) {
 		return "", errors.New("could not decrypt alert webhook")
 	}
 	return string(plain), nil
-}
-
-func (a *App) encryptMFASecret(value string) (string, error) {
-	key := sha256.Sum256([]byte(a.cfg.MFAEncryptionKey))
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", err
-	}
-	return "mfa:v1:" + base64.RawStdEncoding.EncodeToString(gcm.Seal(nonce, nonce, []byte(value), nil)), nil
-}
-
-func (a *App) decryptMFASecret(value string) (string, error) {
-	if !strings.HasPrefix(value, "mfa:v1:") {
-		return "", errors.New("invalid MFA secret")
-	}
-	encoded, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(value, "mfa:v1:"))
-	if err != nil {
-		return "", err
-	}
-	key := sha256.Sum256([]byte(a.cfg.MFAEncryptionKey))
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-	if len(encoded) < gcm.NonceSize() {
-		return "", errors.New("invalid MFA secret")
-	}
-	plain, err := gcm.Open(nil, encoded[:gcm.NonceSize()], encoded[gcm.NonceSize():], nil)
-	return string(plain), err
-}
-
-func totpCode(secret string, at time.Time) (string, bool) {
-	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(strings.ReplaceAll(secret, " ", "")))
-	if err != nil {
-		return "", false
-	}
-	counter := uint64(at.Unix() / 30)
-	message := make([]byte, 8)
-	for i := 7; i >= 0; i-- {
-		message[i] = byte(counter)
-		counter >>= 8
-	}
-	mac := hmac.New(sha1.New, key)
-	_, _ = mac.Write(message)
-	sum := mac.Sum(nil)
-	offset := int(sum[len(sum)-1] & 0x0f)
-	value := int(sum[offset]&0x7f)<<24 | int(sum[offset+1])<<16 | int(sum[offset+2])<<8 | int(sum[offset+3])
-	return fmt.Sprintf("%06d", value%1000000), true
-}
-
-func validTOTP(secret, code string) bool {
-	code = strings.TrimSpace(code)
-	for _, delta := range []int{-30, 0, 30} {
-		want, ok := totpCode(secret, time.Now().Add(time.Duration(delta)*time.Second))
-		if ok && hmac.Equal([]byte(want), []byte(code)) {
-			return true
-		}
-	}
-	return false
 }
 
 func alertWebhookHint(value string) string {
@@ -369,6 +343,8 @@ func main() {
 	}
 	app := &App{pg: pg, mongoClient: mongoClient, configs: mongoClient.Database(cfg.MongoDatabase).Collection("probe_configs"), cfg: cfg, client: netguard.NewHTTPClient()}
 	app.engine = probe.NewEngine(app.client, pgBaselines{pg})
+	app.authn = auth.NewService(pgAuthStore{pg}, auth.NewSigner(cfg.JWTSecret), cfg.MFAEncryptionKey, cfg.SessionHours)
+	app.oidc = auth.NewOIDC(auth.OIDCConfig{AuthURL: cfg.OIDCAuthURL, TokenURL: cfg.OIDCTokenURL, UserInfoURL: cfg.OIDCUserInfoURL, ClientID: cfg.OIDCClientID, ClientSecret: cfg.OIDCClientSecret, RedirectURL: cfg.OIDCRedirectURL}, app.client)
 	if err := app.encryptLegacyAlertWebhooks(ctx); err != nil {
 		panic(err)
 	}
@@ -525,70 +501,28 @@ func cors(allowlist string) gin.HandlerFunc {
 
 func (a *App) auth() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		raw := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
-		if strings.HasPrefix(raw, "meridian_") {
-			hash := sha256.Sum256([]byte(raw))
-			var id uuid.UUID
-			var name string
-			var targetID *uuid.UUID
-			var scopes []string
-			err := a.pg.QueryRow(c, `SELECT id,name,target_id,scopes FROM api_tokens WHERE token_hash=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`, hex.EncodeToString(hash[:])).Scan(&id, &name, &targetID, &scopes)
-			if err != nil {
-				c.JSON(401, gin.H{"error": "invalid, expired, or revoked API token"})
-				c.Abort()
-				return
-			}
-			_, _ = a.pg.Exec(c, `UPDATE api_tokens SET last_used_at=now() WHERE id=$1`, id)
-			c.Set("actor_email", "integration: "+name)
-			c.Set("actor_role", "integration")
-			c.Set("actor_id", "")
-			c.Set("token_scopes", scopes)
-			if targetID != nil {
-				c.Set("token_target_id", targetID.String())
+		actor, err := a.authn.Authenticate(c, c.GetHeader("Authorization"))
+		if err != nil {
+			c.JSON(401, gin.H{"error": err.Error()})
+			c.Abort()
+			return
+		}
+		c.Set("actor_email", actor.Email)
+		c.Set("actor_role", actor.Role)
+		c.Set("actor_id", actor.ID)
+		if actor.Role == auth.RoleIntegration {
+			c.Set("token_scopes", actor.Scopes)
+			if actor.TargetID != "" {
+				c.Set("token_target_id", actor.TargetID)
 			}
 			if c.Request.Method != http.MethodPost || (!strings.HasSuffix(c.Request.URL.Path, "/probe") && !strings.HasSuffix(c.Request.URL.Path, "/gate")) {
 				c.JSON(403, gin.H{"error": "API tokens can only be used for their scoped probe or release-gate action"})
 				c.Abort()
 				return
 			}
-			c.Next()
-			return
+		} else {
+			c.Set("session_id", actor.SessionID)
 		}
-		token, err := jwt.Parse(raw, func(t *jwt.Token) (any, error) { return []byte(a.cfg.JWTSecret), nil }, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
-		if err != nil || !token.Valid {
-			c.JSON(401, gin.H{"error": "unauthorized"})
-			c.Abort()
-			return
-		}
-		claims, ok := token.Claims.(jwt.MapClaims)
-		_, emailOK := claims["sub"].(string)
-		_, roleOK := claims["role"].(string)
-		id, idOK := claims["uid"].(string)
-		sessionID, sessionOK := claims["sid"].(string)
-		if !ok || !emailOK || !roleOK || !idOK || !sessionOK {
-			c.JSON(401, gin.H{"error": "unauthorized"})
-			c.Abort()
-			return
-		}
-		userID, userErr := uuid.Parse(id)
-		sessionUUID, sessionErr := uuid.Parse(sessionID)
-		if userErr != nil || sessionErr != nil {
-			c.JSON(401, gin.H{"error": "unauthorized"})
-			c.Abort()
-			return
-		}
-		var currentEmail, currentRole string
-		err = a.pg.QueryRow(c, `SELECT u.email,u.role FROM user_sessions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.user_id=$2 AND s.revoked_at IS NULL AND s.expires_at>now()`, sessionUUID, userID).Scan(&currentEmail, &currentRole)
-		if err != nil {
-			c.JSON(401, gin.H{"error": "session expired or revoked"})
-			c.Abort()
-			return
-		}
-		_, _ = a.pg.Exec(c, `UPDATE user_sessions SET last_seen_at=now() WHERE id=$1`, sessionUUID)
-		c.Set("actor_email", currentEmail)
-		c.Set("actor_role", currentRole)
-		c.Set("actor_id", id)
-		c.Set("session_id", sessionID)
 		c.Next()
 	}
 }
@@ -608,16 +542,9 @@ func (s *Scheduler) Stats() (int, int) {
 
 func (a *App) agentAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		key := strings.TrimSpace(c.GetHeader("X-Meridian-Agent-Key"))
-		if !strings.HasPrefix(key, "meridian_agent_") {
-			c.JSON(401, gin.H{"error": "invalid agent key"})
-			c.Abort()
-			return
-		}
-		sum := sha256.Sum256([]byte(key))
-		var id uuid.UUID
-		if a.pg.QueryRow(c, `SELECT id FROM agents WHERE key_hash=$1 AND revoked_at IS NULL`, hex.EncodeToString(sum[:])).Scan(&id) != nil {
-			c.JSON(401, gin.H{"error": "invalid or revoked agent key"})
+		id, err := a.authn.AuthenticateAgent(c, c.GetHeader("X-Meridian-Agent-Key"))
+		if err != nil {
+			c.JSON(401, gin.H{"error": err.Error()})
 			c.Abort()
 			return
 		}
@@ -760,35 +687,24 @@ func (a *App) operationsStatus(c *gin.Context) {
 	c.JSON(200, gin.H{"status": state, "database": database, "mongo": mongoStatus, "scheduler": gin.H{"scheduled_targets": scheduled, "active_probes": running}, "alerts": gin.H{"enabled_rules": alerts, "smtp_configured": a.cfg.SMTPHost != "" && a.cfg.SMTPFrom != ""}, "agents": gin.H{"active": agents}, "targets": targets, "retention": gin.H{"days": a.cfg.RetentionDays, "last_run_at": lastAt, "last_error": lastErr}})
 }
 
-func (a *App) oidcEnabled() bool {
-	return a.cfg.OIDCAuthURL != "" && a.cfg.OIDCTokenURL != "" && a.cfg.OIDCUserInfoURL != "" && a.cfg.OIDCClientID != "" && a.cfg.OIDCClientSecret != "" && a.cfg.OIDCRedirectURL != ""
-}
-func (a *App) oidcConfig(c *gin.Context) { c.JSON(200, gin.H{"enabled": a.oidcEnabled()}) }
+func (a *App) oidcConfig(c *gin.Context) { c.JSON(200, gin.H{"enabled": a.oidc.Enabled()}) }
 func (a *App) oidcLogin(c *gin.Context) {
-	if !a.oidcEnabled() {
+	if !a.oidc.Enabled() {
 		c.JSON(404, gin.H{"error": "SSO is not configured"})
 		return
 	}
-	raw := make([]byte, 24)
-	if _, err := io.ReadFull(rand.Reader, raw); err != nil {
+	state, err := auth.NewState()
+	if err != nil {
 		c.JSON(500, gin.H{"error": "could not start SSO"})
 		return
 	}
-	state := base64.RawURLEncoding.EncodeToString(raw)
 	c.SetCookie("meridian_oidc_state", state, 300, "/auth/oidc", "", false, true)
-	target, err := url.Parse(a.cfg.OIDCAuthURL)
+	target, err := a.oidc.AuthCodeURL(state)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "SSO configuration is invalid"})
 		return
 	}
-	query := target.Query()
-	query.Set("response_type", "code")
-	query.Set("client_id", a.cfg.OIDCClientID)
-	query.Set("redirect_uri", a.cfg.OIDCRedirectURL)
-	query.Set("scope", "openid profile email")
-	query.Set("state", state)
-	target.RawQuery = query.Encode()
-	c.Redirect(http.StatusFound, target.String())
+	c.Redirect(http.StatusFound, target)
 }
 func (a *App) oidcCallback(c *gin.Context) {
 	stateCookie, err := c.Cookie("meridian_oidc_state")
@@ -801,53 +717,9 @@ func (a *App) oidcCallback(c *gin.Context) {
 		c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_error=cancelled")
 		return
 	}
-	form := url.Values{"grant_type": {"authorization_code"}, "code": {c.Query("code")}, "redirect_uri": {a.cfg.OIDCRedirectURL}, "client_id": {a.cfg.OIDCClientID}, "client_secret": {a.cfg.OIDCClientSecret}}
-	req, err := http.NewRequestWithContext(c, http.MethodPost, a.cfg.OIDCTokenURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_error=exchange")
-		return
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := a.client.Do(req)
-	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if resp != nil {
-			resp.Body.Close()
-		}
-		c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_error=exchange")
-		return
-	}
-	var token struct {
-		AccessToken string `json:"access_token"`
-	}
-	err = json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&token)
-	resp.Body.Close()
-	if err != nil || token.AccessToken == "" {
-		c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_error=identity")
-		return
-	}
-	userReq, err := http.NewRequestWithContext(c, http.MethodGet, a.cfg.OIDCUserInfoURL, nil)
-	if err != nil {
-		c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_error=identity")
-		return
-	}
-	userReq.Header.Set("Authorization", "Bearer "+token.AccessToken)
-	userResp, err := a.client.Do(userReq)
-	if err != nil || userResp.StatusCode < 200 || userResp.StatusCode >= 300 {
-		if userResp != nil {
-			userResp.Body.Close()
-		}
-		c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_error=identity")
-		return
-	}
-	var profile struct {
-		Email         string `json:"email"`
-		EmailVerified bool   `json:"email_verified"`
-	}
-	err = json.NewDecoder(io.LimitReader(userResp.Body, 1024*1024)).Decode(&profile)
-	userResp.Body.Close()
-	email := strings.ToLower(strings.TrimSpace(profile.Email))
-	if err != nil || email == "" || !profile.EmailVerified {
-		c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_error=identity")
+	email, failure := a.oidc.Identity(c, c.Query("code"))
+	if failure != "" {
+		c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_error="+failure)
 		return
 	}
 	var userID uuid.UUID
@@ -870,14 +742,11 @@ func (a *App) oidcCallback(c *gin.Context) {
 			return
 		}
 	}
-	expiresAt := time.Now().Add(time.Duration(a.cfg.SessionHours) * time.Hour)
-	var sessionID uuid.UUID
-	if a.pg.QueryRow(c, `INSERT INTO user_sessions(user_id,expires_at) VALUES($1,$2) RETURNING id`, userID, expiresAt).Scan(&sessionID) != nil {
+	signed, _, err := a.authn.StartSession(c, userID, email, role)
+	if err != nil {
 		c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_error=session")
 		return
 	}
-	session := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": email, "uid": userID.String(), "sid": sessionID.String(), "role": role, "exp": expiresAt.Unix()})
-	signed, _ := session.SignedString([]byte(a.cfg.JWTSecret))
 	c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_token="+url.QueryEscape(signed))
 }
 
@@ -1008,15 +877,13 @@ func (a *App) createAgent(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "agent name is required"})
 		return
 	}
-	bytes := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, bytes); err != nil {
+	key, keyHash, err := auth.NewToken(auth.AgentKeyPrefix)
+	if err != nil {
 		c.JSON(500, gin.H{"error": "could not generate agent key"})
 		return
 	}
-	key := "meridian_agent_" + base64.RawURLEncoding.EncodeToString(bytes)
-	sum := sha256.Sum256([]byte(key))
 	var id uuid.UUID
-	err := a.pg.QueryRow(c, `INSERT INTO agents(name,key_hash) VALUES($1,$2) RETURNING id`, strings.TrimSpace(in.Name), hex.EncodeToString(sum[:])).Scan(&id)
+	err = a.pg.QueryRow(c, `INSERT INTO agents(name,key_hash) VALUES($1,$2) RETURNING id`, strings.TrimSpace(in.Name), keyHash).Scan(&id)
 	if err != nil {
 		c.JSON(409, gin.H{"error": "agent name is already in use"})
 		return
@@ -1361,15 +1228,13 @@ func (a *App) createAPIToken(c *gin.Context) {
 		}
 		expiresAt = &parsed
 	}
-	bytes := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, bytes); err != nil {
+	plain, tokenHash, err := auth.NewToken(auth.APITokenPrefix)
+	if err != nil {
 		c.JSON(500, gin.H{"error": "could not generate API token"})
 		return
 	}
-	plain := "meridian_" + base64.RawURLEncoding.EncodeToString(bytes)
-	sum := sha256.Sum256([]byte(plain))
 	var id uuid.UUID
-	err := a.pg.QueryRow(c, `INSERT INTO api_tokens(name,token_hash,target_id,scopes,expires_at,created_by) VALUES($1,$2,$3,$4,$5,NULLIF($6,'')::uuid) RETURNING id`, strings.TrimSpace(in.Name), hex.EncodeToString(sum[:]), targetID, in.Scopes, expiresAt, c.GetString("actor_id")).Scan(&id)
+	err = a.pg.QueryRow(c, `INSERT INTO api_tokens(name,token_hash,target_id,scopes,expires_at,created_by) VALUES($1,$2,$3,$4,$5,NULLIF($6,'')::uuid) RETURNING id`, strings.TrimSpace(in.Name), tokenHash, targetID, in.Scopes, expiresAt, c.GetString("actor_id")).Scan(&id)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not create API token"})
 		return
@@ -1410,58 +1275,15 @@ func (a *App) login(c *gin.Context) {
 		return
 	}
 	if mfaEnabled {
-		challenge := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"typ": "mfa", "uid": userID.String(), "exp": time.Now().Add(5 * time.Minute).Unix()})
-		signed, _ := challenge.SignedString([]byte(a.cfg.JWTSecret))
-		c.JSON(200, gin.H{"mfa_required": true, "challenge": signed})
+		c.JSON(200, gin.H{"mfa_required": true, "challenge": a.authn.Signer().MFAChallenge(userID)})
 		return
 	}
-	expiresAt := time.Now().Add(time.Duration(a.cfg.SessionHours) * time.Hour)
-	var sessionID uuid.UUID
-	if err := a.pg.QueryRow(c, `INSERT INTO user_sessions(user_id,expires_at) VALUES($1,$2) RETURNING id`, userID, expiresAt).Scan(&sessionID); err != nil {
+	signed, expiresAt, err := a.authn.StartSession(c, userID, in.Email, role)
+	if err != nil {
 		c.JSON(500, gin.H{"error": "could not create session"})
 		return
 	}
-	t := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": in.Email, "uid": userID.String(), "sid": sessionID.String(), "role": role, "exp": expiresAt.Unix()})
-	signed, _ := t.SignedString([]byte(a.cfg.JWTSecret))
 	c.JSON(200, gin.H{"token": signed, "expires_at": expiresAt, "user": gin.H{"id": userID, "email": in.Email, "role": role}})
-}
-
-func mfaChallenge(token, secret string) (uuid.UUID, error) {
-	parsed, err := jwt.Parse(token, func(t *jwt.Token) (any, error) { return []byte(secret), nil }, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
-	if err != nil || !parsed.Valid {
-		return uuid.Nil, errors.New("invalid MFA challenge")
-	}
-	claims, ok := parsed.Claims.(jwt.MapClaims)
-	if !ok || claims["typ"] != "mfa" {
-		return uuid.Nil, errors.New("invalid MFA challenge")
-	}
-	id, ok := claims["uid"].(string)
-	if !ok {
-		return uuid.Nil, errors.New("invalid MFA challenge")
-	}
-	return uuid.Parse(id)
-}
-
-func randomRecoveryCode() (string, error) {
-	bytes := make([]byte, 6)
-	if _, err := io.ReadFull(rand.Reader, bytes); err != nil {
-		return "", err
-	}
-	return strings.ToUpper(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(bytes)), nil
-}
-
-func (a *App) verifyMFAForUser(ctx context.Context, userID uuid.UUID, code string) bool {
-	var encrypted string
-	if a.pg.QueryRow(ctx, `SELECT mfa_secret FROM users WHERE id=$1 AND mfa_enabled=true`, userID).Scan(&encrypted) != nil {
-		return false
-	}
-	secret, err := a.decryptMFASecret(encrypted)
-	if err == nil && validTOTP(secret, code) {
-		return true
-	}
-	sum := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(code))))
-	var id uuid.UUID
-	return a.pg.QueryRow(ctx, `UPDATE mfa_recovery_codes SET used_at=now() WHERE user_id=$1 AND code_hash=$2 AND used_at IS NULL RETURNING id`, userID, hex.EncodeToString(sum[:])).Scan(&id) == nil
 }
 
 func (a *App) verifyMFAChallenge(c *gin.Context) {
@@ -1473,8 +1295,8 @@ func (a *App) verifyMFAChallenge(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "challenge and authentication code are required"})
 		return
 	}
-	userID, err := mfaChallenge(in.Challenge, a.cfg.JWTSecret)
-	if err != nil || !a.verifyMFAForUser(c, userID, in.Code) {
+	userID, err := a.authn.Signer().ParseMFAChallenge(in.Challenge)
+	if err != nil || !a.authn.VerifyMFA(c, userID, in.Code) {
 		c.JSON(401, gin.H{"error": "invalid or expired authentication code"})
 		return
 	}
@@ -1483,25 +1305,21 @@ func (a *App) verifyMFAChallenge(c *gin.Context) {
 		c.JSON(401, gin.H{"error": "invalid authentication challenge"})
 		return
 	}
-	expiresAt := time.Now().Add(time.Duration(a.cfg.SessionHours) * time.Hour)
-	var sessionID uuid.UUID
-	if a.pg.QueryRow(c, `INSERT INTO user_sessions(user_id,expires_at) VALUES($1,$2) RETURNING id`, userID, expiresAt).Scan(&sessionID) != nil {
+	signed, expiresAt, err := a.authn.StartSession(c, userID, email, role)
+	if err != nil {
 		c.JSON(500, gin.H{"error": "could not create session"})
 		return
 	}
-	session := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": email, "uid": userID.String(), "sid": sessionID.String(), "role": role, "exp": expiresAt.Unix()})
-	signed, _ := session.SignedString([]byte(a.cfg.JWTSecret))
 	c.JSON(200, gin.H{"token": signed, "expires_at": expiresAt, "user": gin.H{"id": userID, "email": email, "role": role}})
 }
 
 func (a *App) mfaSetup(c *gin.Context) {
-	bytes := make([]byte, 20)
-	if _, err := io.ReadFull(rand.Reader, bytes); err != nil {
+	secret, err := auth.NewTOTPSecret()
+	if err != nil {
 		c.JSON(500, gin.H{"error": "could not create MFA secret"})
 		return
 	}
-	secret := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(bytes)
-	encrypted, err := a.encryptMFASecret(secret)
+	encrypted, err := auth.EncryptMFASecret(a.authn.MFAKey(), secret)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not protect MFA secret"})
 		return
@@ -1537,8 +1355,8 @@ func (a *App) mfaConfirm(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "start MFA setup first"})
 		return
 	}
-	secret, err := a.decryptMFASecret(encrypted)
-	if err != nil || !validTOTP(secret, in.Code) {
+	secret, err := auth.DecryptMFASecret(a.authn.MFAKey(), encrypted)
+	if err != nil || !auth.ValidTOTP(secret, in.Code) {
 		c.JSON(400, gin.H{"error": "invalid authentication code"})
 		return
 	}
@@ -1554,13 +1372,12 @@ func (a *App) mfaConfirm(c *gin.Context) {
 		return
 	}
 	for i := 0; i < 10; i++ {
-		code, err := randomRecoveryCode()
+		code, err := auth.NewRecoveryCode()
 		if err != nil {
 			c.JSON(500, gin.H{"error": "could not enable MFA"})
 			return
 		}
-		sum := sha256.Sum256([]byte(code))
-		if _, err = tx.Exec(c, `INSERT INTO mfa_recovery_codes(user_id,code_hash) VALUES($1,$2)`, userID, hex.EncodeToString(sum[:])); err != nil {
+		if _, err = tx.Exec(c, `INSERT INTO mfa_recovery_codes(user_id,code_hash) VALUES($1,$2)`, userID, auth.HashToken(code)); err != nil {
 			c.JSON(500, gin.H{"error": "could not enable MFA"})
 			return
 		}
@@ -1586,7 +1403,7 @@ func (a *App) mfaDisable(c *gin.Context) {
 		return
 	}
 	userID, _ := uuid.Parse(c.GetString("actor_id"))
-	if !a.verifyMFAForUser(c, userID, in.Code) {
+	if !a.authn.VerifyMFA(c, userID, in.Code) {
 		c.JSON(401, gin.H{"error": "invalid authentication code"})
 		return
 	}
@@ -1627,15 +1444,13 @@ func (a *App) requestPasswordReset(c *gin.Context) {
 	var userID uuid.UUID
 	err := a.pg.QueryRow(c, `SELECT id FROM users WHERE lower(email)=lower($1)`, email).Scan(&userID)
 	if err == nil {
-		bytes := make([]byte, 32)
-		if _, err := io.ReadFull(rand.Reader, bytes); err != nil {
+		plain, tokenHash, err := auth.NewToken(auth.ResetTokenPrefix)
+		if err != nil {
 			c.JSON(500, gin.H{"error": "could not create password reset"})
 			return
 		}
-		plain := "meridian_reset_" + base64.RawURLEncoding.EncodeToString(bytes)
-		sum := sha256.Sum256([]byte(plain))
 		_, _ = a.pg.Exec(c, `UPDATE password_reset_tokens SET used_at=now() WHERE user_id=$1 AND used_at IS NULL`, userID)
-		_, err = a.pg.Exec(c, `INSERT INTO password_reset_tokens(user_id,token_hash,expires_at) VALUES($1,$2,now()+interval '30 minutes')`, userID, hex.EncodeToString(sum[:]))
+		_, err = a.pg.Exec(c, `INSERT INTO password_reset_tokens(user_id,token_hash,expires_at) VALUES($1,$2,now()+interval '30 minutes')`, userID, tokenHash)
 		if err != nil {
 			c.JSON(500, gin.H{"error": "could not create password reset"})
 			return
@@ -1655,7 +1470,7 @@ func (a *App) confirmPasswordReset(c *gin.Context) {
 		Token    string `json:"token"`
 		Password string `json:"password"`
 	}
-	if c.ShouldBindJSON(&in) != nil || !strings.HasPrefix(in.Token, "meridian_reset_") || len(in.Password) < 12 {
+	if c.ShouldBindJSON(&in) != nil || !strings.HasPrefix(in.Token, auth.ResetTokenPrefix) || len(in.Password) < 12 {
 		c.JSON(400, gin.H{"error": "a valid reset token and a password of at least 12 characters are required"})
 		return
 	}
@@ -1670,9 +1485,8 @@ func (a *App) confirmPasswordReset(c *gin.Context) {
 		return
 	}
 	defer tx.Rollback(c)
-	sum := sha256.Sum256([]byte(in.Token))
 	var userID uuid.UUID
-	err = tx.QueryRow(c, `UPDATE password_reset_tokens SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now() RETURNING user_id`, hex.EncodeToString(sum[:])).Scan(&userID)
+	err = tx.QueryRow(c, `UPDATE password_reset_tokens SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now() RETURNING user_id`, auth.HashToken(in.Token)).Scan(&userID)
 	if err != nil {
 		c.JSON(400, gin.H{"error": "reset link is invalid or expired"})
 		return

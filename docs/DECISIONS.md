@@ -42,3 +42,24 @@ depends on a two-method interface instead of the PostgreSQL pool. The
 PostgreSQL implementation returns `found=false` for "no row", which keeps the
 old rule: the first successful run stores the baseline, and a store error never
 changes a probe result.
+
+## D5. `internal/auth` owns authentication logic; HTTP wiring stays in the API layer
+
+`auth.Service.Authenticate` resolves a bearer value to an `Actor`, and
+`AuthenticateAgent` resolves an agent key. The Gin middleware maps the
+returned errors to the same 401 messages as before and keeps two HTTP-shaped
+rules for itself: integration tokens may only `POST .../probe` or
+`.../gate`, and the actor is written into the Gin context under the same
+keys. Token generation, hashing, TOTP, MFA-secret encryption, JWT signing and
+the OIDC exchange are plain functions or small types with no HTTP framework
+dependency.
+
+Why: the security-sensitive rules (hashed lookups, session rows checked on
+every request, role read fresh from the database, single-use recovery codes,
+MFA challenges not usable as sessions) can now be unit-tested with an
+in-memory store. The OIDC callback still redirects with the same `sso_error`
+values; `Identity` returns the failing stage name, which is the value the
+dashboard already expects.
+
+Note: one ordering detail was kept on purpose. `oidcLogin` sets the state
+cookie before it parses `OIDC_AUTH_URL`, exactly as before.

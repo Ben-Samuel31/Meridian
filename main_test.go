@@ -89,31 +89,3 @@ func TestAlertWebhookEncryptionAndMasking(t *testing.T) {
 		t.Fatalf("unsafe hint: %q", hint)
 	}
 }
-
-func TestMFASecretEncryptionAndTOTP(t *testing.T) {
-	app := &App{cfg: config.Config{MFAEncryptionKey: "test-mfa-key"}}
-	secret := "JBSWY3DPEHPK3PXP"
-	ciphertext, err := app.encryptMFASecret(secret)
-	if err != nil || ciphertext == secret {
-		t.Fatalf("MFA secret was not encrypted: %v", err)
-	}
-	decoded, err := app.decryptMFASecret(ciphertext)
-	if err != nil || decoded != secret {
-		t.Fatalf("MFA secret decrypt failed: %v", err)
-	}
-	code, ok := totpCode("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", time.Unix(59, 0))
-	if !ok || code != "287082" {
-		t.Fatalf("unexpected TOTP code: %q", code)
-	}
-}
-
-func TestOIDCConfigurationRequiresCompleteProvider(t *testing.T) {
-	app := &App{cfg: config.Config{OIDCAuthURL: "https://id.example/authorize", OIDCTokenURL: "https://id.example/token", OIDCUserInfoURL: "https://id.example/userinfo", OIDCClientID: "client", OIDCClientSecret: "secret", OIDCRedirectURL: "https://meridian.example/auth/oidc/callback"}}
-	if !app.oidcEnabled() {
-		t.Fatal("complete OIDC config should be enabled")
-	}
-	app.cfg.OIDCClientSecret = ""
-	if app.oidcEnabled() {
-		t.Fatal("incomplete OIDC config must be disabled")
-	}
-}
