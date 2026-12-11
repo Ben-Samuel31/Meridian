@@ -5,7 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,8 +22,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/meridian-observability/meridian/internal/alert"
@@ -34,194 +31,13 @@ import (
 	"github.com/meridian-observability/meridian/internal/netguard"
 	"github.com/meridian-observability/meridian/internal/probe"
 	"github.com/meridian-observability/meridian/internal/scheduler"
+	"github.com/meridian-observability/meridian/internal/store"
 	mongostore "github.com/meridian-observability/meridian/internal/store/mongo"
+	"github.com/meridian-observability/meridian/internal/store/postgres"
 )
 
-//go:embed migrations/*.sql
-var migrations embed.FS
-
-// pgBaselines stores probe response baselines in PostgreSQL.
-type pgBaselines struct{ pg *pgxpool.Pool }
-
-func (b pgBaselines) Baseline(ctx context.Context, targetID uuid.UUID) (map[string]string, bool, error) {
-	var stored []byte
-	err := b.pg.QueryRow(ctx, `SELECT shape FROM response_baselines WHERE target_id=$1`, targetID).Scan(&stored)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	shape := map[string]string{}
-	if err := json.Unmarshal(stored, &shape); err != nil {
-		return nil, false, err
-	}
-	return shape, true, nil
-}
-
-func (b pgBaselines) SaveBaseline(ctx context.Context, targetID uuid.UUID, shape map[string]string) error {
-	encoded, _ := json.Marshal(shape)
-	_, err := b.pg.Exec(ctx, `INSERT INTO response_baselines(target_id,shape) VALUES($1,$2)`, targetID, encoded)
-	return err
-}
-
-// pgAuthStore implements auth.Store on PostgreSQL.
-type pgAuthStore struct{ pg *pgxpool.Pool }
-
-func (s pgAuthStore) ActiveAPIToken(ctx context.Context, hash string) (auth.APIToken, error) {
-	var t auth.APIToken
-	err := s.pg.QueryRow(ctx, `SELECT id,name,target_id,scopes FROM api_tokens WHERE token_hash=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`, hash).Scan(&t.ID, &t.Name, &t.TargetID, &t.Scopes)
-	return t, err
-}
-
-func (s pgAuthStore) TouchAPIToken(ctx context.Context, id uuid.UUID) {
-	_, _ = s.pg.Exec(ctx, `UPDATE api_tokens SET last_used_at=now() WHERE id=$1`, id)
-}
-
-func (s pgAuthStore) ActiveSessionUser(ctx context.Context, sessionID, userID uuid.UUID) (email, role string, err error) {
-	err = s.pg.QueryRow(ctx, `SELECT u.email,u.role FROM user_sessions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.user_id=$2 AND s.revoked_at IS NULL AND s.expires_at>now()`, sessionID, userID).Scan(&email, &role)
-	return email, role, err
-}
-
-func (s pgAuthStore) TouchSession(ctx context.Context, sessionID uuid.UUID) {
-	_, _ = s.pg.Exec(ctx, `UPDATE user_sessions SET last_seen_at=now() WHERE id=$1`, sessionID)
-}
-
-func (s pgAuthStore) CreateSession(ctx context.Context, userID uuid.UUID, expiresAt time.Time) (uuid.UUID, error) {
-	var id uuid.UUID
-	err := s.pg.QueryRow(ctx, `INSERT INTO user_sessions(user_id,expires_at) VALUES($1,$2) RETURNING id`, userID, expiresAt).Scan(&id)
-	return id, err
-}
-
-func (s pgAuthStore) ActiveAgentID(ctx context.Context, keyHash string) (uuid.UUID, error) {
-	var id uuid.UUID
-	err := s.pg.QueryRow(ctx, `SELECT id FROM agents WHERE key_hash=$1 AND revoked_at IS NULL`, keyHash).Scan(&id)
-	return id, err
-}
-
-func (s pgAuthStore) EnabledMFASecret(ctx context.Context, userID uuid.UUID) (string, error) {
-	var encrypted string
-	err := s.pg.QueryRow(ctx, `SELECT mfa_secret FROM users WHERE id=$1 AND mfa_enabled=true`, userID).Scan(&encrypted)
-	return encrypted, err
-}
-
-func (s pgAuthStore) UseRecoveryCode(ctx context.Context, userID uuid.UUID, codeHash string) error {
-	var id uuid.UUID
-	return s.pg.QueryRow(ctx, `UPDATE mfa_recovery_codes SET used_at=now() WHERE user_id=$1 AND code_hash=$2 AND used_at IS NULL RETURNING id`, userID, codeHash).Scan(&id)
-}
-
-// pgAlertStore implements alert.Store on PostgreSQL.
-type pgAlertStore struct{ pg *pgxpool.Pool }
-
-func (s pgAlertStore) IncidentFailureCount(ctx context.Context, incidentID uuid.UUID) (uuid.UUID, int, error) {
-	var targetID uuid.UUID
-	var count int
-	err := s.pg.QueryRow(ctx, `SELECT target_id,failure_count FROM incidents WHERE id=$1`, incidentID).Scan(&targetID, &count)
-	return targetID, count, err
-}
-
-func (s pgAlertStore) RulesForFailure(ctx context.Context, targetID uuid.UUID, count int) ([]alert.Rule, error) {
-	rows, err := s.pg.Query(ctx, `SELECT id,name,webhook_url,email_to FROM alert_rules WHERE target_id=$1 AND enabled=true AND min_failure_count=$2`, targetID, count)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []alert.Rule
-	for rows.Next() {
-		var r alert.Rule
-		if rows.Scan(&r.ID, &r.Name, &r.Webhook, &r.EmailTo) != nil {
-			continue
-		}
-		out = append(out, r)
-	}
-	return out, nil
-}
-
-func (s pgAlertStore) Rule(ctx context.Context, id uuid.UUID) (alert.Rule, error) {
-	r := alert.Rule{ID: id}
-	err := s.pg.QueryRow(ctx, `SELECT name,webhook_url,email_to FROM alert_rules WHERE id=$1`, id).Scan(&r.Name, &r.Webhook, &r.EmailTo)
-	return r, err
-}
-
-func (s pgAlertStore) RecordDelivery(ctx context.Context, d alert.Delivery) {
-	_, _ = s.pg.Exec(ctx, `INSERT INTO alert_deliveries(rule_id,incident_id,channel,status,attempt,response_status,error_message) VALUES($1,$2,$3,$4,$5,NULLIF($6,0),NULLIF($7,''))`, d.RuleID, d.IncidentID, d.Channel, d.Status, d.Attempt, d.ResponseStatus, d.Message)
-}
-
-func (s pgAlertStore) PlaintextWebhookRules(ctx context.Context) ([]alert.Rule, error) {
-	rows, err := s.pg.Query(ctx, `SELECT id,webhook_url FROM alert_rules WHERE webhook_url NOT LIKE 'enc:v1:%'`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []alert.Rule
-	for rows.Next() {
-		var r alert.Rule
-		if err := rows.Scan(&r.ID, &r.Webhook); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-func (s pgAlertStore) SetRuleWebhook(ctx context.Context, id uuid.UUID, webhook string) error {
-	_, err := s.pg.Exec(ctx, `UPDATE alert_rules SET webhook_url=$1 WHERE id=$2`, webhook, id)
-	return err
-}
-
-// pgIncidentStore implements incident.Store on PostgreSQL.
-type pgIncidentStore struct{ pg *pgxpool.Pool }
-
-func (s pgIncidentStore) RecentDeployment(ctx context.Context, targetID uuid.UUID) (incident.Deployment, error) {
-	var d incident.Deployment
-	err := s.pg.QueryRow(ctx, `SELECT id,deployed_at FROM deployment_events WHERE target_id=$1 AND deployed_at <= now() AND deployed_at >= now() - interval '30 minutes' ORDER BY deployed_at DESC LIMIT 1`, targetID).Scan(&d.ID, &d.DeployedAt)
-	return d, err
-}
-
-func (s pgIncidentStore) TouchOpenIncident(ctx context.Context, a incident.Attribution) (int64, error) {
-	tag, err := s.pg.Exec(ctx, `UPDATE incidents SET run_id=$1,attributed_to=$2,nearest_deploy_id=$3,deploy_delta_mins=$4,last_seen_at=now(),failure_count=failure_count+1 WHERE target_id=$5 AND failed_layer=$6 AND status='open'`, a.RunID, a.Class, a.DeployID, a.DeployDeltaMins, a.TargetID, a.Layer)
-	return tag.RowsAffected(), err
-}
-
-func (s pgIncidentStore) LatestOpenIncident(ctx context.Context, targetID uuid.UUID, layer int) (uuid.UUID, error) {
-	var id uuid.UUID
-	err := s.pg.QueryRow(ctx, `SELECT id FROM incidents WHERE target_id=$1 AND failed_layer=$2 AND status='open' ORDER BY last_seen_at DESC LIMIT 1`, targetID, layer).Scan(&id)
-	return id, err
-}
-
-func (s pgIncidentStore) CreateIncident(ctx context.Context, a incident.Attribution) (uuid.UUID, error) {
-	var id uuid.UUID
-	err := s.pg.QueryRow(ctx, `INSERT INTO incidents(target_id,run_id,failed_layer,attributed_to,nearest_deploy_id,deploy_delta_mins,created_at,first_seen_at,last_seen_at,failure_count) VALUES($1,$2,$3,$4,$5,$6,now(),now(),now(),1) RETURNING id`, a.TargetID, a.RunID, a.Layer, a.Class, a.DeployID, a.DeployDeltaMins).Scan(&id)
-	return id, err
-}
-
-func (s pgIncidentStore) ResolveOpenIncidents(ctx context.Context, targetID uuid.UUID, at time.Time) {
-	_, _ = s.pg.Exec(ctx, `UPDATE incidents SET status='resolved',resolved_at=$1,last_seen_at=$1 WHERE target_id=$2 AND status IN ('open','acknowledged')`, at, targetID)
-}
-
-// pgScheduleSource lists the scheduled targets that the server probes itself.
-type pgScheduleSource struct{ pg *pgxpool.Pool }
-
-func (s pgScheduleSource) ScheduledTargets(ctx context.Context) ([]scheduler.Schedule, error) {
-	rows, err := s.pg.Query(ctx, `SELECT id,schedule_interval_seconds FROM targets WHERE schedule_interval_seconds > 0 AND agent_id IS NULL`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []scheduler.Schedule
-	for rows.Next() {
-		var id uuid.UUID
-		var seconds int
-		if err := rows.Scan(&id, &seconds); err != nil {
-			return nil, err
-		}
-		out = append(out, scheduler.Schedule{TargetID: id, Interval: time.Duration(seconds) * time.Second})
-	}
-	return out, rows.Err()
-}
-
 type App struct {
-	pg               *pgxpool.Pool
+	db               *postgres.Store
 	cfg              config.Config
 	client           *http.Client
 	mongo            *mongostore.Store
@@ -242,36 +58,33 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cfg := config.Load()
-	pg, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	db, err := postgres.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
 		panic(err)
 	}
-	if err = pg.Ping(ctx); err != nil {
+	if err = db.Migrate(ctx); err != nil {
 		panic(err)
 	}
-	if err = runMigrations(ctx, pg); err != nil {
-		panic(err)
-	}
-	if err = seedAdmin(ctx, pg, cfg); err != nil {
+	if err = db.SeedAdmin(ctx, cfg.AdminEmail, cfg.AdminPassword); err != nil {
 		panic(err)
 	}
 	mongo, err := mongostore.Connect(cfg.MongoURL, cfg.MongoDatabase)
 	if err != nil {
 		panic(err)
 	}
-	app := &App{pg: pg, mongo: mongo, cfg: cfg, client: netguard.NewHTTPClient()}
-	app.engine = probe.NewEngine(app.client, pgBaselines{pg})
-	app.authn = auth.NewService(pgAuthStore{pg}, auth.NewSigner(cfg.JWTSecret), cfg.MFAEncryptionKey, cfg.SessionHours)
+	app := &App{db: db, mongo: mongo, cfg: cfg, client: netguard.NewHTTPClient()}
+	app.engine = probe.NewEngine(app.client, db)
+	app.authn = auth.NewService(db, auth.NewSigner(cfg.JWTSecret), cfg.MFAEncryptionKey, cfg.SessionHours)
 	app.oidc = auth.NewOIDC(auth.OIDCConfig{AuthURL: cfg.OIDCAuthURL, TokenURL: cfg.OIDCTokenURL, UserInfoURL: cfg.OIDCUserInfoURL, ClientID: cfg.OIDCClientID, ClientSecret: cfg.OIDCClientSecret, RedirectURL: cfg.OIDCRedirectURL}, app.client)
 	app.webhooks = alert.NewWebhookCipher(cfg.AlertWebhookEncryptionKey)
 	app.mailer = alert.NewMailer(alert.SMTPConfig{Host: cfg.SMTPHost, Port: cfg.SMTPPort, Username: cfg.SMTPUsername, Password: cfg.SMTPPassword, From: cfg.SMTPFrom})
-	app.alerts = alert.NewDispatcher(pgAlertStore{pg}, app.client, app.webhooks, app.mailer)
-	app.incidents = incident.NewService(pgIncidentStore{pg}, app.alerts)
+	app.alerts = alert.NewDispatcher(db, app.client, app.webhooks, app.mailer)
+	app.incidents = incident.NewService(db, app.alerts)
 	if err := app.alerts.EncryptPlaintextWebhooks(ctx); err != nil {
 		panic(err)
 	}
 	app.scheduler = scheduler.New(ctx, func(ctx context.Context, targetID uuid.UUID) { _, _ = app.execute(ctx, targetID, "scheduler") })
-	if err := app.scheduler.Start(pgScheduleSource{pg}); err != nil {
+	if err := app.scheduler.Start(db); err != nil {
 		panic(err)
 	}
 	go app.runRetention(ctx)
@@ -289,29 +102,12 @@ func main() {
 	_ = server.Shutdown(shutdownCtx)
 }
 
-func runMigrations(ctx context.Context, pg *pgxpool.Pool) error {
-	b, err := migrations.ReadFile("migrations/001_initial.sql")
-	if err != nil {
-		return err
-	}
-	_, err = pg.Exec(ctx, string(b))
-	return err
-}
-func seedAdmin(ctx context.Context, pg *pgxpool.Pool, cfg config.Config) error {
-	hash, err := bcrypt.GenerateFromPassword([]byte(cfg.AdminPassword), bcrypt.DefaultCost)
-	if err != nil {
-		return err
-	}
-	_, err = pg.Exec(ctx, `INSERT INTO users (email,password_hash,role) VALUES ($1,$2,'admin') ON CONFLICT (email) DO UPDATE SET role='admin'`, cfg.AdminEmail, string(hash))
-	return err
-}
-
 func (a *App) router() *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery(), cors(a.cfg.CORSOrigins))
 	r.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
 	r.GET("/readyz", func(c *gin.Context) {
-		if err := a.pg.Ping(c); err != nil {
+		if err := a.db.Ping(c); err != nil {
 			c.JSON(503, gin.H{"status": "unready"})
 			return
 		}
@@ -517,7 +313,7 @@ func (a *App) audit(action, resourceType, summary string) gin.HandlerFunc {
 		email, _ := c.Get("actor_email")
 		rawID, _ := c.Get("actor_id")
 		resourceID := c.Param("id")
-		_, _ = a.pg.Exec(c, `INSERT INTO audit_events(actor_id,actor_email,action,resource_type,resource_id,summary) VALUES (NULLIF($1,'')::uuid,$2,$3,$4,NULLIF($5,''),$6)`, fmt.Sprint(rawID), fmt.Sprint(email), action, resourceType, resourceID, summary)
+		a.db.RecordAudit(c, fmt.Sprint(rawID), fmt.Sprint(email), action, resourceType, resourceID, summary)
 	}
 }
 
@@ -541,19 +337,7 @@ func (a *App) runRetention(ctx context.Context) {
 func (a *App) cleanupRetention(ctx context.Context) error {
 	a.retentionMu.Lock()
 	defer a.retentionMu.Unlock()
-	tx, err := a.pg.Begin(ctx)
-	if err == nil {
-		defer tx.Rollback(ctx)
-		cutoff := a.cfg.RetentionDays
-		for _, query := range []string{`DELETE FROM incidents i USING probe_runs r WHERE i.run_id=r.id AND r.started_at < now()-make_interval(days=>$1)`, `DELETE FROM probe_runs WHERE started_at < now()-make_interval(days=>$1)`, `DELETE FROM transaction_runs WHERE finished_at < now()-make_interval(days=>$1)`, `DELETE FROM audit_events WHERE created_at < now()-make_interval(days=>$1)`, `DELETE FROM user_sessions WHERE expires_at < now()-make_interval(days=>$1)`, `DELETE FROM password_reset_tokens WHERE expires_at < now()-make_interval(days=>$1)`} {
-			if _, err = tx.Exec(ctx, query, cutoff); err != nil {
-				break
-			}
-		}
-		if err == nil {
-			err = tx.Commit(ctx)
-		}
-	}
+	err := a.db.CleanupRetention(ctx, a.cfg.RetentionDays)
 	a.lastRetentionAt = time.Now().UTC()
 	if err != nil {
 		a.lastRetentionErr = err.Error()
@@ -573,7 +357,7 @@ func (a *App) operationsStatus(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c, 2*time.Second)
 	defer cancel()
 	database := "healthy"
-	if a.pg.Ping(ctx) != nil {
+	if a.db.Ping(ctx) != nil {
 		database = "unhealthy"
 	}
 	mongoStatus := "healthy"
@@ -581,10 +365,8 @@ func (a *App) operationsStatus(c *gin.Context) {
 		mongoStatus = "unhealthy"
 	}
 	scheduled, running := a.scheduler.Stats()
-	var targets, alerts, agents int
-	_ = a.pg.QueryRow(c, `SELECT count(*) FROM targets`).Scan(&targets)
-	_ = a.pg.QueryRow(c, `SELECT count(*) FROM alert_rules WHERE enabled=true`).Scan(&alerts)
-	_ = a.pg.QueryRow(c, `SELECT count(*) FROM agents WHERE revoked_at IS NULL`).Scan(&agents)
+	counts := a.db.OperationsCounts(c)
+	targets, alerts, agents := counts.Targets, counts.EnabledAlertRules, counts.ActiveAgents
 	a.retentionMu.RLock()
 	lastAt, lastErr := a.lastRetentionAt, a.lastRetentionErr
 	a.retentionMu.RUnlock()
@@ -630,9 +412,7 @@ func (a *App) oidcCallback(c *gin.Context) {
 		c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_error="+failure)
 		return
 	}
-	var userID uuid.UUID
-	var role string
-	err = a.pg.QueryRow(c, `SELECT id,role FROM users WHERE lower(email)=lower($1)`, email).Scan(&userID, &role)
+	userID, role, err := a.db.UserByEmail(c, email)
 	if err != nil {
 		if !a.cfg.OIDCAutoProvision {
 			c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_error=access")
@@ -645,7 +425,7 @@ func (a *App) oidcCallback(c *gin.Context) {
 		random := make([]byte, 32)
 		_, _ = io.ReadFull(rand.Reader, random)
 		hash, _ := bcrypt.GenerateFromPassword(random, bcrypt.DefaultCost)
-		if a.pg.QueryRow(c, `INSERT INTO users(email,password_hash,role) VALUES($1,$2,$3) RETURNING id`, email, string(hash), role).Scan(&userID) != nil {
+		if userID, err = a.db.CreateUser(c, email, string(hash), role); err != nil {
 			c.Redirect(http.StatusFound, a.cfg.DashboardURL+"/?sso_error=access")
 			return
 		}
@@ -659,21 +439,14 @@ func (a *App) oidcCallback(c *gin.Context) {
 }
 
 func (a *App) listAuditEvents(c *gin.Context) {
-	rows, err := a.pg.Query(c, `SELECT id,actor_email,action,resource_type,resource_id,summary,created_at FROM audit_events ORDER BY created_at DESC LIMIT 100`)
+	events, err := a.db.ListAuditEvents(c)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not load audit history"})
 		return
 	}
-	defer rows.Close()
 	out := []gin.H{}
-	for rows.Next() {
-		var id uuid.UUID
-		var actor, action, resourceType, summary string
-		var resourceID *string
-		var at time.Time
-		if rows.Scan(&id, &actor, &action, &resourceType, &resourceID, &summary, &at) == nil {
-			out = append(out, gin.H{"id": id, "actor_email": actor, "action": action, "resource_type": resourceType, "resource_id": resourceID, "summary": summary, "created_at": at})
-		}
+	for _, e := range events {
+		out = append(out, gin.H{"id": e.ID, "actor_email": e.ActorEmail, "action": e.Action, "resource_type": e.ResourceType, "resource_id": e.ResourceID, "summary": e.Summary, "created_at": e.CreatedAt})
 	}
 	c.JSON(200, out)
 }
@@ -689,8 +462,7 @@ func (a *App) createUser(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "could not create user"})
 		return
 	}
-	var id uuid.UUID
-	err = a.pg.QueryRow(c, `INSERT INTO users(email,password_hash,role) VALUES($1,$2,$3) RETURNING id`, strings.TrimSpace(in.Email), string(hash), in.Role).Scan(&id)
+	id, err := a.db.CreateUser(c, strings.TrimSpace(in.Email), string(hash), in.Role)
 	if err != nil {
 		c.JSON(409, gin.H{"error": "a user with that email already exists"})
 		return
@@ -698,20 +470,14 @@ func (a *App) createUser(c *gin.Context) {
 	c.JSON(201, gin.H{"id": id, "email": strings.TrimSpace(in.Email), "role": in.Role})
 }
 func (a *App) listUsers(c *gin.Context) {
-	rows, err := a.pg.Query(c, `SELECT id,email,role,created_at FROM users ORDER BY email`)
+	users, err := a.db.ListUsers(c)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not load users"})
 		return
 	}
-	defer rows.Close()
 	out := []gin.H{}
-	for rows.Next() {
-		var id uuid.UUID
-		var email, role string
-		var created time.Time
-		if rows.Scan(&id, &email, &role, &created) == nil {
-			out = append(out, gin.H{"id": id, "email": email, "role": role, "created_at": created})
-		}
+	for _, u := range users {
+		out = append(out, gin.H{"id": u.ID, "email": u.Email, "role": u.Role, "created_at": u.CreatedAt})
 	}
 	c.JSON(200, out)
 }
@@ -725,55 +491,38 @@ func (a *App) deleteUser(c *gin.Context) {
 		c.JSON(401, gin.H{"error": "unauthorized"})
 		return
 	}
-	tag, err := a.pg.Exec(c, `DELETE FROM users WHERE id=$1 AND id<>$2`, id, actorID)
+	deleted, err := a.db.DeleteUser(c, id, actorID)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not delete user"})
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if deleted == 0 {
 		c.JSON(400, gin.H{"error": "you cannot delete your own account, or the user no longer exists"})
 		return
 	}
 	c.Status(204)
 }
 func (a *App) listAPITokens(c *gin.Context) {
-	rows, err := a.pg.Query(c, `SELECT id,name,target_id,scopes,expires_at,revoked_at,last_used_at,created_at FROM api_tokens ORDER BY created_at DESC`)
+	tokens, err := a.db.ListAPITokens(c)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not load API tokens"})
 		return
 	}
-	defer rows.Close()
 	out := []gin.H{}
-	for rows.Next() {
-		var id uuid.UUID
-		var name string
-		var targetID *uuid.UUID
-		var scopes []string
-		var expires, revoked, used *time.Time
-		var created time.Time
-		if rows.Scan(&id, &name, &targetID, &scopes, &expires, &revoked, &used, &created) == nil {
-			out = append(out, gin.H{"id": id, "name": name, "target_id": targetID, "scopes": scopes, "expires_at": expires, "revoked_at": revoked, "last_used_at": used, "created_at": created})
-		}
+	for _, t := range tokens {
+		out = append(out, gin.H{"id": t.ID, "name": t.Name, "target_id": t.TargetID, "scopes": t.Scopes, "expires_at": t.ExpiresAt, "revoked_at": t.RevokedAt, "last_used_at": t.LastUsedAt, "created_at": t.CreatedAt})
 	}
 	c.JSON(200, out)
 }
 func (a *App) listAgents(c *gin.Context) {
-	rows, err := a.pg.Query(c, `SELECT a.id,a.name,a.last_seen_at,a.revoked_at,a.created_at,COUNT(t.id) FROM agents a LEFT JOIN targets t ON t.agent_id=a.id GROUP BY a.id ORDER BY a.created_at DESC`)
+	agents, err := a.db.ListAgents(c)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not load agents"})
 		return
 	}
-	defer rows.Close()
 	out := []gin.H{}
-	for rows.Next() {
-		var id uuid.UUID
-		var name string
-		var seen, revoked *time.Time
-		var created time.Time
-		var targets int
-		if rows.Scan(&id, &name, &seen, &revoked, &created, &targets) == nil {
-			out = append(out, gin.H{"id": id, "name": name, "last_seen_at": seen, "revoked_at": revoked, "created_at": created, "assigned_targets": targets})
-		}
+	for _, x := range agents {
+		out = append(out, gin.H{"id": x.ID, "name": x.Name, "last_seen_at": x.LastSeenAt, "revoked_at": x.RevokedAt, "created_at": x.CreatedAt, "assigned_targets": x.AssignedTargets})
 	}
 	c.JSON(200, out)
 }
@@ -790,8 +539,7 @@ func (a *App) createAgent(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "could not generate agent key"})
 		return
 	}
-	var id uuid.UUID
-	err = a.pg.QueryRow(c, `INSERT INTO agents(name,key_hash) VALUES($1,$2) RETURNING id`, strings.TrimSpace(in.Name), keyHash).Scan(&id)
+	id, err := a.db.CreateAgent(c, strings.TrimSpace(in.Name), keyHash)
 	if err != nil {
 		c.JSON(409, gin.H{"error": "agent name is already in use"})
 		return
@@ -803,12 +551,12 @@ func (a *App) revokeAgent(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tag, err := a.pg.Exec(c, `UPDATE agents SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL`, id)
+	revoked, err := a.db.RevokeAgent(c, id)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not revoke agent"})
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if revoked == 0 {
 		c.JSON(404, gin.H{"error": "active agent not found"})
 		return
 	}
@@ -833,15 +581,13 @@ func (a *App) assignAgent(c *gin.Context) {
 			c.JSON(400, gin.H{"error": "agent_id must be a UUID"})
 			return
 		}
-		var active bool
-		if a.pg.QueryRow(c, `SELECT EXISTS(SELECT 1 FROM agents WHERE id=$1 AND revoked_at IS NULL)`, parsed).Scan(&active) != nil || !active {
+		if active, err := a.db.AgentActive(c, parsed); err != nil || !active {
 			c.JSON(404, gin.H{"error": "active agent not found"})
 			return
 		}
 		agentID = &parsed
 	}
-	var interval int
-	err := a.pg.QueryRow(c, `UPDATE targets SET agent_id=$1 WHERE id=$2 RETURNING schedule_interval_seconds`, agentID, targetID).Scan(&interval)
+	interval, err := a.db.AssignAgent(c, targetID, agentID)
 	if err != nil {
 		c.JSON(404, gin.H{"error": "target not found"})
 		return
@@ -855,26 +601,22 @@ func (a *App) assignAgent(c *gin.Context) {
 }
 func (a *App) agentHeartbeat(c *gin.Context) {
 	id, _ := uuid.Parse(c.GetString("agent_id"))
-	_, _ = a.pg.Exec(c, `UPDATE agents SET last_seen_at=now() WHERE id=$1`, id)
+	a.db.TouchAgent(c, id)
 	c.JSON(200, gin.H{"status": "connected", "agent_id": id})
 }
 func (a *App) agentAssignments(c *gin.Context) {
 	id, _ := uuid.Parse(c.GetString("agent_id"))
-	_, _ = a.pg.Exec(c, `UPDATE agents SET last_seen_at=now() WHERE id=$1`, id)
-	rows, err := a.pg.Query(c, `SELECT id,name,base_url,type,schedule_interval_seconds FROM targets WHERE agent_id=$1 ORDER BY name`, id)
+	a.db.TouchAgent(c, id)
+	targets, err := a.db.AgentTargets(c, id)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not load assignments"})
 		return
 	}
-	defer rows.Close()
 	out := []gin.H{}
-	for rows.Next() {
-		var t probe.Target
-		if rows.Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds) == nil {
-			cfg, err := a.mongo.Config(c, t.ID)
-			if err == nil {
-				out = append(out, gin.H{"target": t, "config": cfg})
-			}
+	for _, t := range targets {
+		cfg, err := a.mongo.Config(c, t.ID)
+		if err == nil {
+			out = append(out, gin.H{"target": t, "config": cfg})
 		}
 	}
 	c.JSON(200, gin.H{"agent_id": id, "assignments": out})
@@ -892,8 +634,7 @@ func (a *App) agentRun(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "target_id, pass/fail status, and four layer results are required"})
 		return
 	}
-	var assigned bool
-	if a.pg.QueryRow(c, `SELECT EXISTS(SELECT 1 FROM targets WHERE id=$1 AND agent_id=$2)`, in.TargetID, agentID).Scan(&assigned) != nil || !assigned {
+	if assigned, err := a.db.TargetAssignedTo(c, in.TargetID, agentID); err != nil || !assigned {
 		c.JSON(403, gin.H{"error": "target is not assigned to this agent"})
 		return
 	}
@@ -903,19 +644,13 @@ func (a *App) agentRun(c *gin.Context) {
 	if in.FinishedAt.IsZero() {
 		in.FinishedAt = time.Now().UTC()
 	}
-	var runID uuid.UUID
-	err := a.pg.QueryRow(c, `INSERT INTO probe_runs(target_id,triggered_by,started_at,finished_at,overall_status) VALUES($1,$2,$3,$4,$5) RETURNING id`, in.TargetID, "agent:"+agentID.String(), in.StartedAt, in.FinishedAt, in.OverallStatus).Scan(&runID)
+	runID, err := a.db.InsertCompletedRun(c, in.TargetID, "agent:"+agentID.String(), in.StartedAt, in.FinishedAt, in.OverallStatus)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not record agent run"})
 		return
 	}
 	for _, result := range in.Results {
-		var diagnostics any
-		if result.Diagnostics != nil {
-			b, _ := json.Marshal(result.Diagnostics)
-			diagnostics = string(b)
-		}
-		if _, err := a.pg.Exec(c, `INSERT INTO probe_results(run_id,layer,status,latency_ms,error_msg,checked_at,diagnostics) VALUES($1,$2,$3,$4,$5,$6,$7)`, runID, result.Layer, result.Status, result.LatencyMS, result.ErrorMessage, result.CheckedAt, diagnostics); err != nil {
+		if err := a.db.SaveResult(c, runID, result); err != nil {
 			c.JSON(500, gin.H{"error": "could not record agent result"})
 			return
 		}
@@ -930,7 +665,7 @@ func (a *App) agentRun(c *gin.Context) {
 	} else {
 		a.incidents.RecordRecovery(c, in.TargetID, in.FinishedAt)
 	}
-	_, _ = a.pg.Exec(c, `UPDATE agents SET last_seen_at=now() WHERE id=$1`, agentID)
+	a.db.TouchAgent(c, agentID)
 	c.JSON(201, gin.H{"id": runID})
 }
 
@@ -944,21 +679,14 @@ type WorkflowStep struct {
 }
 
 func (a *App) listWorkflows(c *gin.Context) {
-	rows, err := a.pg.Query(c, `SELECT w.id,w.target_id,w.name,w.steps,w.created_at,t.name FROM transaction_workflows w JOIN targets t ON t.id=w.target_id ORDER BY w.created_at DESC`)
+	workflows, err := a.db.ListWorkflows(c)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not load workflows"})
 		return
 	}
-	defer rows.Close()
 	out := []gin.H{}
-	for rows.Next() {
-		var id, tid uuid.UUID
-		var name, target string
-		var steps []byte
-		var at time.Time
-		if rows.Scan(&id, &tid, &name, &steps, &at, &target) == nil {
-			out = append(out, gin.H{"id": id, "target_id": tid, "target_name": target, "name": name, "steps": json.RawMessage(steps), "created_at": at})
-		}
+	for _, w := range workflows {
+		out = append(out, gin.H{"id": w.ID, "target_id": w.TargetID, "target_name": w.TargetName, "name": w.Name, "steps": json.RawMessage(w.Steps), "created_at": w.CreatedAt})
 	}
 	c.JSON(200, out)
 }
@@ -984,8 +712,7 @@ func (a *App) createWorkflow(c *gin.Context) {
 		}
 	}
 	steps, _ := json.Marshal(in.Steps)
-	var id uuid.UUID
-	err = a.pg.QueryRow(c, `INSERT INTO transaction_workflows(target_id,name,steps) VALUES($1,$2,$3) RETURNING id`, tid, strings.TrimSpace(in.Name), steps).Scan(&id)
+	id, err := a.db.CreateWorkflow(c, tid, strings.TrimSpace(in.Name), steps)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not save workflow"})
 		return
@@ -997,12 +724,12 @@ func (a *App) deleteWorkflow(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tag, err := a.pg.Exec(c, `DELETE FROM transaction_workflows WHERE id=$1`, id)
+	deleted, err := a.db.DeleteWorkflow(c, id)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not delete workflow"})
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if deleted == 0 {
 		c.JSON(404, gin.H{"error": "workflow not found"})
 		return
 	}
@@ -1013,9 +740,8 @@ func (a *App) runWorkflow(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var tid uuid.UUID
-	var raw []byte
-	if err := a.pg.QueryRow(c, `SELECT target_id,steps FROM transaction_workflows WHERE id=$1`, id).Scan(&tid, &raw); err != nil {
+	tid, raw, err := a.db.Workflow(c, id)
+	if err != nil {
 		c.JSON(404, gin.H{"error": "workflow not found"})
 		return
 	}
@@ -1076,7 +802,7 @@ func (a *App) runWorkflow(c *gin.Context) {
 	}
 	finished := time.Now().UTC()
 	encoded, _ := json.Marshal(results)
-	_, _ = a.pg.Exec(c, `INSERT INTO transaction_runs(workflow_id,started_at,finished_at,status,results) VALUES($1,$2,$3,$4,$5)`, id, started, finished, status, encoded)
+	a.db.RecordWorkflowRun(c, id, started, finished, status, encoded)
 	c.JSON(201, gin.H{"workflow_id": id, "status": status, "started_at": started, "finished_at": finished, "results": results})
 }
 func replaceVars(value string, vars map[string]string) string {
@@ -1139,8 +865,7 @@ func (a *App) createAPIToken(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "could not generate API token"})
 		return
 	}
-	var id uuid.UUID
-	err = a.pg.QueryRow(c, `INSERT INTO api_tokens(name,token_hash,target_id,scopes,expires_at,created_by) VALUES($1,$2,$3,$4,$5,NULLIF($6,'')::uuid) RETURNING id`, strings.TrimSpace(in.Name), tokenHash, targetID, in.Scopes, expiresAt, c.GetString("actor_id")).Scan(&id)
+	id, err := a.db.CreateAPIToken(c, strings.TrimSpace(in.Name), tokenHash, targetID, in.Scopes, expiresAt, c.GetString("actor_id"))
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not create API token"})
 		return
@@ -1152,12 +877,12 @@ func (a *App) revokeAPIToken(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tag, err := a.pg.Exec(c, `UPDATE api_tokens SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL`, id)
+	revoked, err := a.db.RevokeAPIToken(c, id)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not revoke API token"})
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if revoked == 0 {
 		c.JSON(404, gin.H{"error": "active API token not found"})
 		return
 	}
@@ -1172,15 +897,13 @@ func (a *App) login(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "email and password are required"})
 		return
 	}
-	var hash, role string
-	var mfaEnabled bool
-	var userID uuid.UUID
-	err := a.pg.QueryRow(c, `SELECT id,password_hash,role,mfa_enabled FROM users WHERE email=$1`, in.Email).Scan(&userID, &hash, &role, &mfaEnabled)
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(in.Password)) != nil {
+	user, err := a.db.CredentialsByEmail(c, in.Email)
+	userID, role := user.ID, user.Role
+	if err != nil || bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(in.Password)) != nil {
 		c.JSON(401, gin.H{"error": "invalid credentials"})
 		return
 	}
-	if mfaEnabled {
+	if user.MFAEnabled {
 		c.JSON(200, gin.H{"mfa_required": true, "challenge": a.authn.Signer().MFAChallenge(userID)})
 		return
 	}
@@ -1206,8 +929,8 @@ func (a *App) verifyMFAChallenge(c *gin.Context) {
 		c.JSON(401, gin.H{"error": "invalid or expired authentication code"})
 		return
 	}
-	var email, role string
-	if a.pg.QueryRow(c, `SELECT email,role FROM users WHERE id=$1`, userID).Scan(&email, &role) != nil {
+	email, role, err := a.db.UserEmailRole(c, userID)
+	if err != nil {
 		c.JSON(401, gin.H{"error": "invalid authentication challenge"})
 		return
 	}
@@ -1230,7 +953,7 @@ func (a *App) mfaSetup(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "could not protect MFA secret"})
 		return
 	}
-	if _, err = a.pg.Exec(c, `UPDATE users SET mfa_secret=$1,mfa_enabled=false WHERE id=$2`, encrypted, c.GetString("actor_id")); err != nil {
+	if err = a.db.StartMFASetup(c, c.GetString("actor_id"), encrypted); err != nil {
 		c.JSON(500, gin.H{"error": "could not save MFA setup"})
 		return
 	}
@@ -1239,8 +962,8 @@ func (a *App) mfaSetup(c *gin.Context) {
 }
 
 func (a *App) mfaStatus(c *gin.Context) {
-	var enabled bool
-	if a.pg.QueryRow(c, `SELECT mfa_enabled FROM users WHERE id=$1`, c.GetString("actor_id")).Scan(&enabled) != nil {
+	enabled, err := a.db.MFAEnabled(c, c.GetString("actor_id"))
+	if err != nil {
 		c.JSON(500, gin.H{"error": "could not load MFA status"})
 		return
 	}
@@ -1256,8 +979,8 @@ func (a *App) mfaConfirm(c *gin.Context) {
 		return
 	}
 	userID, _ := uuid.Parse(c.GetString("actor_id"))
-	var encrypted string
-	if a.pg.QueryRow(c, `SELECT mfa_secret FROM users WHERE id=$1`, userID).Scan(&encrypted) != nil {
+	encrypted, err := a.db.MFASecret(c, userID)
+	if err != nil {
 		c.JSON(400, gin.H{"error": "start MFA setup first"})
 		return
 	}
@@ -1267,33 +990,17 @@ func (a *App) mfaConfirm(c *gin.Context) {
 		return
 	}
 	codes := []string{}
-	tx, err := a.pg.Begin(c)
-	if err != nil {
-		c.JSON(500, gin.H{"error": "could not enable MFA"})
-		return
-	}
-	defer tx.Rollback(c)
-	if _, err = tx.Exec(c, `DELETE FROM mfa_recovery_codes WHERE user_id=$1`, userID); err != nil {
-		c.JSON(500, gin.H{"error": "could not enable MFA"})
-		return
-	}
+	hashes := []string{}
 	for i := 0; i < 10; i++ {
 		code, err := auth.NewRecoveryCode()
 		if err != nil {
 			c.JSON(500, gin.H{"error": "could not enable MFA"})
 			return
 		}
-		if _, err = tx.Exec(c, `INSERT INTO mfa_recovery_codes(user_id,code_hash) VALUES($1,$2)`, userID, auth.HashToken(code)); err != nil {
-			c.JSON(500, gin.H{"error": "could not enable MFA"})
-			return
-		}
 		codes = append(codes, code)
+		hashes = append(hashes, auth.HashToken(code))
 	}
-	if _, err = tx.Exec(c, `UPDATE users SET mfa_enabled=true WHERE id=$1`, userID); err != nil {
-		c.JSON(500, gin.H{"error": "could not enable MFA"})
-		return
-	}
-	if err = tx.Commit(c); err != nil {
+	if err = a.db.EnableMFA(c, userID, hashes); err != nil {
 		c.JSON(500, gin.H{"error": "could not enable MFA"})
 		return
 	}
@@ -1313,12 +1020,10 @@ func (a *App) mfaDisable(c *gin.Context) {
 		c.JSON(401, gin.H{"error": "invalid authentication code"})
 		return
 	}
-	_, err := a.pg.Exec(c, `UPDATE users SET mfa_enabled=false,mfa_secret=NULL WHERE id=$1`, userID)
-	if err != nil {
+	if err := a.db.DisableMFA(c, userID); err != nil {
 		c.JSON(500, gin.H{"error": "could not disable MFA"})
 		return
 	}
-	_, _ = a.pg.Exec(c, `DELETE FROM mfa_recovery_codes WHERE user_id=$1`, userID)
 	c.JSON(200, gin.H{"status": "MFA disabled"})
 }
 
@@ -1335,17 +1040,14 @@ func (a *App) requestPasswordReset(c *gin.Context) {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(in.Email))
-	var userID uuid.UUID
-	err := a.pg.QueryRow(c, `SELECT id FROM users WHERE lower(email)=lower($1)`, email).Scan(&userID)
+	userID, err := a.db.UserIDByEmail(c, email)
 	if err == nil {
 		plain, tokenHash, err := auth.NewToken(auth.ResetTokenPrefix)
 		if err != nil {
 			c.JSON(500, gin.H{"error": "could not create password reset"})
 			return
 		}
-		_, _ = a.pg.Exec(c, `UPDATE password_reset_tokens SET used_at=now() WHERE user_id=$1 AND used_at IS NULL`, userID)
-		_, err = a.pg.Exec(c, `INSERT INTO password_reset_tokens(user_id,token_hash,expires_at) VALUES($1,$2,now()+interval '30 minutes')`, userID, tokenHash)
-		if err != nil {
+		if err = a.db.CreatePasswordReset(c, userID, tokenHash); err != nil {
 			c.JSON(500, gin.H{"error": "could not create password reset"})
 			return
 		}
@@ -1373,27 +1075,12 @@ func (a *App) confirmPasswordReset(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "could not update password"})
 		return
 	}
-	tx, err := a.pg.Begin(c)
-	if err != nil {
-		c.JSON(500, gin.H{"error": "could not update password"})
-		return
-	}
-	defer tx.Rollback(c)
-	var userID uuid.UUID
-	err = tx.QueryRow(c, `UPDATE password_reset_tokens SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now() RETURNING user_id`, auth.HashToken(in.Token)).Scan(&userID)
-	if err != nil {
+	err = a.db.ResetPassword(c, auth.HashToken(in.Token), string(hash))
+	if errors.Is(err, store.ErrResetTokenInvalid) {
 		c.JSON(400, gin.H{"error": "reset link is invalid or expired"})
 		return
 	}
-	if _, err = tx.Exec(c, `UPDATE users SET password_hash=$1 WHERE id=$2`, string(hash), userID); err != nil {
-		c.JSON(500, gin.H{"error": "could not update password"})
-		return
-	}
-	if _, err = tx.Exec(c, `UPDATE user_sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL`, userID); err != nil {
-		c.JSON(500, gin.H{"error": "could not update password"})
-		return
-	}
-	if err = tx.Commit(c); err != nil {
+	if err != nil {
 		c.JSON(500, gin.H{"error": "could not update password"})
 		return
 	}
@@ -1406,8 +1093,7 @@ func (a *App) logout(c *gin.Context) {
 		c.JSON(401, gin.H{"error": "unauthorized"})
 		return
 	}
-	_, err = a.pg.Exec(c, `UPDATE user_sessions SET revoked_at=now() WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL`, sessionID, c.GetString("actor_id"))
-	if err != nil {
+	if _, err = a.db.RevokeSession(c, sessionID, c.GetString("actor_id")); err != nil {
 		c.JSON(500, gin.H{"error": "could not end session"})
 		return
 	}
@@ -1415,20 +1101,14 @@ func (a *App) logout(c *gin.Context) {
 }
 
 func (a *App) listSessions(c *gin.Context) {
-	rows, err := a.pg.Query(c, `SELECT id,created_at,expires_at,last_seen_at,revoked_at FROM user_sessions WHERE user_id=$1 ORDER BY created_at DESC LIMIT 20`, c.GetString("actor_id"))
+	sessions, err := a.db.ListSessions(c, c.GetString("actor_id"))
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not load sessions"})
 		return
 	}
-	defer rows.Close()
 	items := []gin.H{}
-	for rows.Next() {
-		var id uuid.UUID
-		var createdAt, expiresAt, lastSeenAt time.Time
-		var revokedAt *time.Time
-		if rows.Scan(&id, &createdAt, &expiresAt, &lastSeenAt, &revokedAt) == nil {
-			items = append(items, gin.H{"id": id, "created_at": createdAt, "expires_at": expiresAt, "last_seen_at": lastSeenAt, "revoked_at": revokedAt, "current": id.String() == c.GetString("session_id")})
-		}
+	for _, s := range sessions {
+		items = append(items, gin.H{"id": s.ID, "created_at": s.CreatedAt, "expires_at": s.ExpiresAt, "last_seen_at": s.LastSeenAt, "revoked_at": s.RevokedAt, "current": s.ID.String() == c.GetString("session_id")})
 	}
 	c.JSON(200, items)
 }
@@ -1438,12 +1118,12 @@ func (a *App) revokeSession(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tag, err := a.pg.Exec(c, `UPDATE user_sessions SET revoked_at=now() WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL`, id, c.GetString("actor_id"))
+	revoked, err := a.db.RevokeSession(c, id, c.GetString("actor_id"))
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not revoke session"})
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if revoked == 0 {
 		c.JSON(404, gin.H{"error": "active session not found"})
 		return
 	}
@@ -1455,12 +1135,12 @@ func (a *App) revokeUserSessions(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tag, err := a.pg.Exec(c, `UPDATE user_sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL`, id)
+	revoked, err := a.db.RevokeUserSessions(c, id)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not revoke user sessions"})
 		return
 	}
-	c.JSON(200, gin.H{"revoked": tag.RowsAffected()})
+	c.JSON(200, gin.H{"revoked": revoked})
 }
 
 func parseID(c *gin.Context) (uuid.UUID, bool) {
@@ -1492,32 +1172,12 @@ func (a *App) createTarget(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "base_url is blocked by outbound security policy: " + err.Error()})
 		return
 	}
-	// Target names are unique, ignoring case and surrounding whitespace. The
-	// transaction-scoped advisory lock serialises concurrent creates of the same
-	// name so two requests cannot both pass the existence check.
-	tx, err := a.pg.Begin(c)
-	if err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
-		return
-	}
-	defer tx.Rollback(c)
-	if _, err := tx.Exec(c, `SELECT pg_advisory_xact_lock(hashtext('target-name:' || lower($1)))`, in.Name); err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
-		return
-	}
-	var exists bool
-	if err := tx.QueryRow(c, `SELECT EXISTS (SELECT 1 FROM targets WHERE lower(btrim(name)) = lower($1))`, in.Name).Scan(&exists); err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
-		return
-	}
-	if exists {
+	// Target names are unique, ignoring case and surrounding whitespace; the
+	// store serialises concurrent creates of the same name.
+	t, err := a.db.CreateTarget(c, in.Name, in.BaseURL, in.Type)
+	if errors.Is(err, store.ErrDuplicateTargetName) {
 		c.JSON(409, gin.H{"error": fmt.Sprintf("A target named %q already exists. Choose a different name.", in.Name), "code": "duplicate_target_name"})
 		return
-	}
-	var t probe.Target
-	err = tx.QueryRow(c, `INSERT INTO targets(name,base_url,type) VALUES($1,$2,$3) RETURNING id,name,base_url,type,schedule_interval_seconds,created_at`, in.Name, in.BaseURL, in.Type).Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt)
-	if err == nil {
-		err = tx.Commit(c)
 	}
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
@@ -1526,17 +1186,10 @@ func (a *App) createTarget(c *gin.Context) {
 	c.JSON(201, t)
 }
 func (a *App) listTargets(c *gin.Context) {
-	rows, err := a.pg.Query(c, `SELECT id,name,base_url,type,schedule_interval_seconds,created_at FROM targets ORDER BY created_at DESC`)
+	out, err := a.db.ListTargets(c)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
-	}
-	defer rows.Close()
-	out := []probe.Target{}
-	for rows.Next() {
-		var t probe.Target
-		_ = rows.Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt)
-		out = append(out, t)
 	}
 	c.JSON(200, out)
 }
@@ -1558,29 +1211,13 @@ func (a *App) deleteTarget(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tx, err := a.pg.Begin(c)
+	deleted, err := a.db.DeleteTarget(c, id)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-	defer tx.Rollback(c)
-	// Incidents retain foreign keys to targets and deployment events, so remove
-	// them before deleting the target (the remaining probe data cascades).
-	if _, err = tx.Exec(c, `DELETE FROM incidents WHERE target_id=$1`, id); err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
-		return
-	}
-	result, err := tx.Exec(c, `DELETE FROM targets WHERE id=$1`, id)
-	if err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
-		return
-	}
-	if result.RowsAffected() == 0 {
+	if !deleted {
 		c.JSON(404, gin.H{"error": "target not found"})
-		return
-	}
-	if err = tx.Commit(c); err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
 	a.scheduler.Upsert(id, 0)
@@ -1591,9 +1228,7 @@ func (a *App) deleteTarget(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 func (a *App) target(ctx context.Context, id uuid.UUID) (probe.Target, error) {
-	var t probe.Target
-	err := a.pg.QueryRow(ctx, `SELECT id,name,base_url,type,schedule_interval_seconds,created_at FROM targets WHERE id=$1`, id).Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt)
-	return t, err
+	return a.db.Target(ctx, id)
 }
 func (a *App) putSchedule(c *gin.Context) {
 	id, ok := parseID(c)
@@ -1607,9 +1242,7 @@ func (a *App) putSchedule(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "interval_seconds must be 0 (disabled) or at least 30"})
 		return
 	}
-	var t probe.Target
-	var agentID *uuid.UUID
-	err := a.pg.QueryRow(c, `UPDATE targets SET schedule_interval_seconds=$1 WHERE id=$2 RETURNING id,name,base_url,type,schedule_interval_seconds,created_at,agent_id`, in.IntervalSeconds, id).Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt, &agentID)
+	t, agentID, err := a.db.SetSchedule(c, id, in.IntervalSeconds)
 	if err != nil {
 		c.JSON(404, gin.H{"error": "target not found"})
 		return
@@ -1690,20 +1323,13 @@ func (a *App) execute(ctx context.Context, targetID uuid.UUID, trigger string) (
 		return probe.Run{}, errors.New("target configuration not found")
 	}
 	started := time.Now().UTC()
-	var runID uuid.UUID
-	err = a.pg.QueryRow(ctx, `INSERT INTO probe_runs(target_id,triggered_by,started_at,overall_status) VALUES($1,$2,$3,'running') RETURNING id`, targetID, trigger, started).Scan(&runID)
+	runID, err := a.db.StartRun(ctx, targetID, trigger, started)
 	if err != nil {
 		return probe.Run{}, err
 	}
 	results, failed := a.engine.Run(ctx, t, cfg)
 	for _, r := range results {
-		var diagnostics any
-		if r.Diagnostics != nil {
-			b, _ := json.Marshal(r.Diagnostics)
-			diagnostics = string(b)
-		}
-		_, err = a.pg.Exec(ctx, `INSERT INTO probe_results(run_id,layer,status,latency_ms,error_msg,checked_at,diagnostics) VALUES($1,$2,$3,$4,$5,$6,$7)`, runID, r.Layer, r.Status, r.LatencyMS, r.ErrorMessage, r.CheckedAt, diagnostics)
-		if err != nil {
+		if err = a.db.SaveResult(ctx, runID, r); err != nil {
 			return probe.Run{}, err
 		}
 	}
@@ -1712,8 +1338,7 @@ func (a *App) execute(ctx context.Context, targetID uuid.UUID, trigger string) (
 		status = "fail"
 	}
 	finished := time.Now().UTC()
-	_, err = a.pg.Exec(ctx, `UPDATE probe_runs SET finished_at=$1,overall_status=$2 WHERE id=$3`, finished, status, runID)
-	if err != nil {
+	if err = a.db.FinishRun(ctx, runID, finished, status); err != nil {
 		return probe.Run{}, err
 	}
 	out := probe.Run{ID: runID, TargetID: targetID, OverallStatus: status, StartedAt: started, FinishedAt: finished, Results: results}
@@ -1738,8 +1363,7 @@ func (a *App) pauseTarget(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var t probe.Target
-	err := a.pg.QueryRow(c, `UPDATE targets SET schedule_interval_seconds=0 WHERE id=$1 RETURNING id,name,base_url,type,schedule_interval_seconds,created_at`, id).Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt)
+	t, err := a.db.PauseTarget(c, id)
 	if err != nil {
 		c.JSON(404, gin.H{"error": "target not found"})
 		return
@@ -1752,17 +1376,10 @@ func (a *App) listRuns(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rows, err := a.pg.Query(c, `SELECT id,target_id,overall_status,started_at,finished_at FROM probe_runs WHERE target_id=$1 ORDER BY started_at DESC LIMIT 50`, id)
+	out, err := a.db.ListRuns(c, id)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
-	}
-	defer rows.Close()
-	out := []probe.Run{}
-	for rows.Next() {
-		var r probe.Run
-		_ = rows.Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, &r.FinishedAt)
-		out = append(out, r)
 	}
 	c.JSON(200, out)
 }
@@ -1771,45 +1388,22 @@ func (a *App) getRun(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var r probe.Run
-	err := a.pg.QueryRow(c, `SELECT id,target_id,overall_status,started_at,finished_at FROM probe_runs WHERE id=$1`, id).Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, &r.FinishedAt)
+	r, err := a.db.Run(c, id)
 	if err != nil {
 		c.JSON(404, gin.H{"error": "run not found"})
 		return
 	}
-	rows, _ := a.pg.Query(c, `SELECT layer,status,latency_ms,COALESCE(error_msg,''),checked_at,COALESCE(diagnostics,'{}'::jsonb) FROM probe_results WHERE run_id=$1 ORDER BY layer`, id)
-	defer rows.Close()
-	for rows.Next() {
-		var x probe.LayerResult
-		var diagnostics []byte
-		_ = rows.Scan(&x.Layer, &x.Status, &x.LatencyMS, &x.ErrorMessage, &x.CheckedAt, &diagnostics)
-		if len(diagnostics) > 0 && string(diagnostics) != "null" {
-			_ = json.Unmarshal(diagnostics, &x.Diagnostics)
-		}
-		r.Results = append(r.Results, x)
-	}
 	c.JSON(200, r)
 }
 func (a *App) listIncidents(c *gin.Context) {
-	rows, err := a.pg.Query(c, `SELECT i.id,i.target_id,i.run_id,i.failed_layer,i.attributed_to,i.nearest_deploy_id,i.deploy_delta_mins,i.created_at,i.status,i.first_seen_at,i.last_seen_at,i.resolved_at,i.failure_count,i.owner,i.acknowledged_at,i.acknowledgement_note,i.resolution_note,t.name FROM incidents i JOIN targets t ON t.id=i.target_id ORDER BY CASE WHEN i.status='resolved' THEN 1 ELSE 0 END,i.last_seen_at DESC LIMIT 100`)
+	incidents, err := a.db.ListIncidents(c)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-	defer rows.Close()
 	out := []gin.H{}
-	for rows.Next() {
-		var id, tid, rid uuid.UUID
-		var layer, delta int
-		var class, name string
-		var dep *uuid.UUID
-		var created, firstSeen, lastSeen time.Time
-		var resolvedAt, acknowledgedAt *time.Time
-		var owner, acknowledgementNote, resolutionNote *string
-		var status string
-		var failureCount int
-		_ = rows.Scan(&id, &tid, &rid, &layer, &class, &dep, &delta, &created, &status, &firstSeen, &lastSeen, &resolvedAt, &failureCount, &owner, &acknowledgedAt, &acknowledgementNote, &resolutionNote, &name)
-		out = append(out, gin.H{"id": id, "target_id": tid, "target_name": name, "run_id": rid, "failed_layer": layer, "attributed_to": class, "nearest_deploy_id": dep, "deploy_delta_mins": delta, "created_at": created, "status": status, "first_seen_at": firstSeen, "last_seen_at": lastSeen, "resolved_at": resolvedAt, "failure_count": failureCount, "owner": owner, "acknowledged_at": acknowledgedAt, "acknowledgement_note": acknowledgementNote, "resolution_note": resolutionNote})
+	for _, x := range incidents {
+		out = append(out, gin.H{"id": x.ID, "target_id": x.TargetID, "target_name": x.TargetName, "run_id": x.RunID, "failed_layer": x.FailedLayer, "attributed_to": x.AttributedTo, "nearest_deploy_id": x.NearestDeployID, "deploy_delta_mins": x.DeployDeltaMins, "created_at": x.CreatedAt, "status": x.Status, "first_seen_at": x.FirstSeenAt, "last_seen_at": x.LastSeenAt, "resolved_at": x.ResolvedAt, "failure_count": x.FailureCount, "owner": x.Owner, "acknowledged_at": x.AcknowledgedAt, "acknowledgement_note": x.AcknowledgementNote, "resolution_note": x.ResolutionNote})
 	}
 	c.JSON(200, out)
 }
@@ -1830,12 +1424,12 @@ func (a *App) acknowledgeIncident(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "owner is required"})
 		return
 	}
-	tag, err := a.pg.Exec(c, `UPDATE incidents SET status='acknowledged',owner=$1,acknowledged_at=now(),acknowledgement_note=$2 WHERE id=$3 AND status IN ('open','acknowledged')`, strings.TrimSpace(in.Owner), strings.TrimSpace(in.Note), id)
+	changed, err := a.db.AcknowledgeIncident(c, id, strings.TrimSpace(in.Owner), strings.TrimSpace(in.Note))
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if changed == 0 {
 		c.JSON(409, gin.H{"error": "incident is already resolved or was not found"})
 		return
 	}
@@ -1853,38 +1447,30 @@ func (a *App) resolveIncident(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "invalid resolution"})
 		return
 	}
-	tag, err := a.pg.Exec(c, `UPDATE incidents SET status='resolved',resolved_at=now(),resolution_note=$1 WHERE id=$2 AND status IN ('open','acknowledged')`, strings.TrimSpace(in.Note), id)
+	changed, err := a.db.ResolveIncident(c, id, strings.TrimSpace(in.Note))
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if changed == 0 {
 		c.JSON(409, gin.H{"error": "incident is already resolved or was not found"})
 		return
 	}
 	c.JSON(200, gin.H{"status": "resolved", "id": id})
 }
 func (a *App) listAlertRules(c *gin.Context) {
-	rows, err := a.pg.Query(c, `SELECT id,target_id,name,min_failure_count,webhook_url,email_to,enabled,created_at FROM alert_rules ORDER BY created_at DESC`)
+	rules, err := a.db.ListAlertRules(c)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-	defer rows.Close()
 	out := []gin.H{}
-	for rows.Next() {
-		var id, targetID uuid.UUID
-		var name, webhook string
-		var emailTo *string
-		var threshold int
-		var enabled bool
-		var created time.Time
-		_ = rows.Scan(&id, &targetID, &name, &threshold, &webhook, &emailTo, &enabled, &created)
+	for _, r := range rules {
 		hint := "configured"
-		if plain, err := a.webhooks.Decrypt(webhook); err == nil {
+		if plain, err := a.webhooks.Decrypt(r.Webhook); err == nil {
 			hint = alert.Hint(plain)
 		}
-		out = append(out, gin.H{"id": id, "target_id": targetID, "name": name, "min_failure_count": threshold, "webhook_configured": webhook != "", "webhook_hint": hint, "email_to": emailTo, "enabled": enabled, "created_at": created})
+		out = append(out, gin.H{"id": r.ID, "target_id": r.TargetID, "name": r.Name, "min_failure_count": r.MinFailureCount, "webhook_configured": r.Webhook != "", "webhook_hint": hint, "email_to": r.EmailTo, "enabled": r.Enabled, "created_at": r.CreatedAt})
 	}
 	c.JSON(200, out)
 }
@@ -1893,24 +1479,14 @@ func (a *App) listAlertDeliveries(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rows, err := a.pg.Query(c, `SELECT id,incident_id,channel,status,attempt,response_status,error_message,created_at FROM alert_deliveries WHERE rule_id=$1 ORDER BY created_at DESC LIMIT 100`, ruleID)
+	deliveries, err := a.db.ListAlertDeliveries(c, ruleID)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not load alert deliveries"})
 		return
 	}
-	defer rows.Close()
 	out := []gin.H{}
-	for rows.Next() {
-		var id uuid.UUID
-		var incidentID *uuid.UUID
-		var channel, status string
-		var attempt int
-		var responseStatus *int
-		var message *string
-		var created time.Time
-		if rows.Scan(&id, &incidentID, &channel, &status, &attempt, &responseStatus, &message, &created) == nil {
-			out = append(out, gin.H{"id": id, "incident_id": incidentID, "channel": channel, "status": status, "attempt": attempt, "response_status": responseStatus, "error_message": message, "created_at": created})
-		}
+	for _, d := range deliveries {
+		out = append(out, gin.H{"id": d.ID, "incident_id": d.IncidentID, "channel": d.Channel, "status": d.Status, "attempt": d.Attempt, "response_status": d.ResponseStatus, "error_message": d.ErrorMessage, "created_at": d.CreatedAt})
 	}
 	c.JSON(200, out)
 }
@@ -1929,48 +1505,13 @@ func (a *App) testAlertRule(c *gin.Context) {
 	}
 }
 
-// targetWindowStats is one target's probe totals over a trailing window.
-type targetWindowStats struct {
-	ID               uuid.UUID
-	Name             string
-	Runs             int
-	Passed           int
-	Failed           int
-	UptimePercent    float64
-	AverageLatencyMS int
-}
-
-// windowStats returns per-target run counts, uptime, and average run latency
-// (sum of layer latencies) for the trailing `hours`, ordered by target name.
-func (a *App) windowStats(ctx context.Context, hours int) ([]targetWindowStats, error) {
-	rows, err := a.pg.Query(ctx, `SELECT t.id,t.name,COUNT(r.id),COUNT(r.id) FILTER (WHERE r.overall_status='pass'),COUNT(r.id) FILTER (WHERE r.overall_status='fail'),COALESCE(AVG(x.latency),0) FROM targets t LEFT JOIN probe_runs r ON r.target_id=t.id AND r.started_at >= now() - ($1 * interval '1 hour') LEFT JOIN LATERAL (SELECT SUM(latency_ms) AS latency FROM probe_results WHERE run_id=r.id) x ON true GROUP BY t.id,t.name ORDER BY t.name`, hours)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []targetWindowStats{}
-	for rows.Next() {
-		var s targetWindowStats
-		var latency float64
-		if err := rows.Scan(&s.ID, &s.Name, &s.Runs, &s.Passed, &s.Failed, &latency); err != nil {
-			return nil, err
-		}
-		if s.Runs > 0 {
-			s.UptimePercent = float64(s.Passed) * 100 / float64(s.Runs)
-		}
-		s.AverageLatencyMS = int(latency)
-		out = append(out, s)
-	}
-	return out, rows.Err()
-}
-
 func (a *App) analytics(c *gin.Context) {
 	hours, _ := strconv.Atoi(c.DefaultQuery("hours", "24"))
 	if hours != 24 && hours != 168 && hours != 720 {
 		c.JSON(400, gin.H{"error": "hours must be 24, 168, or 720"})
 		return
 	}
-	stats, err := a.windowStats(c, hours)
+	stats, err := a.db.WindowStats(c, hours)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -2026,66 +1567,19 @@ func fillBuckets(counts map[int][2]int, now time.Time) []overviewBucket {
 func (a *App) overview(c *gin.Context) {
 	const hours = overviewBucketCount
 	now := time.Now().UTC()
-	stats, err := a.windowStats(c, hours)
+	stats, err := a.db.WindowStats(c, hours)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
 
-	meta := map[uuid.UUID]probe.Target{}
-	if rows, err := a.pg.Query(c, `SELECT id,type,base_url FROM targets`); err == nil {
-		for rows.Next() {
-			var t probe.Target
-			if rows.Scan(&t.ID, &t.Type, &t.BaseURL) == nil {
-				meta[t.ID] = t
-			}
-		}
-		rows.Close()
-	}
-
-	type latest struct {
-		status string
-		at     time.Time
-	}
-	latestByTarget := map[uuid.UUID]latest{}
-	if rows, err := a.pg.Query(c, `SELECT DISTINCT ON (target_id) target_id,overall_status,started_at FROM probe_runs WHERE overall_status <> 'running' ORDER BY target_id, started_at DESC`); err == nil {
-		for rows.Next() {
-			var id uuid.UUID
-			var l latest
-			if rows.Scan(&id, &l.status, &l.at) == nil {
-				latestByTarget[id] = l
-			}
-		}
-		rows.Close()
-	}
-
-	buckets := map[uuid.UUID]map[int][2]int{}
-	if rows, err := a.pg.Query(c, `SELECT target_id, LEAST(FLOOR(EXTRACT(EPOCH FROM ($1::timestamptz - started_at)) / 3600)::int, $2::int - 1), COUNT(*) FILTER (WHERE overall_status='pass'), COUNT(*) FILTER (WHERE overall_status='fail') FROM probe_runs WHERE started_at > $1::timestamptz - ($2 * interval '1 hour') AND started_at <= $1::timestamptz GROUP BY 1,2`, now, hours); err == nil {
-		for rows.Next() {
-			var id uuid.UUID
-			var ago, pass, fail int
-			if rows.Scan(&id, &ago, &pass, &fail) == nil {
-				if buckets[id] == nil {
-					buckets[id] = map[int][2]int{}
-				}
-				buckets[id][ago] = [2]int{pass, fail}
-			}
-		}
-		rows.Close()
-	}
-
+	meta := a.db.TargetSummaries(c)
+	latestByTarget := a.db.LatestRuns(c)
+	buckets := a.db.HourlyCounts(c, now, hours)
 	slos := map[uuid.UUID]gin.H{}
-	if rows, err := a.pg.Query(c, `SELECT s.target_id,s.target_uptime_percent,s.window_hours,x.total,x.passed FROM slo_targets s LEFT JOIN LATERAL (SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE overall_status='pass') AS passed FROM probe_runs r WHERE r.target_id=s.target_id AND r.started_at >= now() - (s.window_hours * interval '1 hour')) x ON true`); err == nil {
-		for rows.Next() {
-			var id uuid.UUID
-			var target float64
-			var window, total, passed int
-			if rows.Scan(&id, &target, &window, &total, &passed) == nil {
-				_, _, state := sloState(total, passed, target)
-				slos[id] = gin.H{"target_uptime_percent": target, "window_hours": window, "state": state}
-			}
-		}
-		rows.Close()
+	for _, w := range a.db.SLOWindows(c) {
+		_, _, state := sloState(w.Total, w.Passed, w.TargetUptimePercent)
+		slos[w.TargetID] = gin.H{"target_uptime_percent": w.TargetUptimePercent, "window_hours": w.WindowHours, "state": state}
 	}
 
 	var passing, failing, noData, runs, failedRuns, sloBreached, sloAtRisk int
@@ -2096,8 +1590,8 @@ func (a *App) overview(c *gin.Context) {
 		status := "unknown"
 		var lastChecked *time.Time
 		if seen {
-			status = l.status
-			at := l.at
+			status = l.Status
+			at := l.At
 			lastChecked = &at
 		}
 		switch status {
@@ -2148,19 +1642,14 @@ func (a *App) analyticsTrends(c *gin.Context) {
 			return
 		}
 	}
-	rows, err := a.pg.Query(c, `SELECT date_trunc($1,started_at),COUNT(*),COUNT(*) FILTER (WHERE overall_status='pass'),COALESCE(AVG((SELECT SUM(latency_ms) FROM probe_results WHERE run_id=probe_runs.id)),0),COUNT(*) FILTER (WHERE overall_status='fail') FROM probe_runs WHERE started_at>=now()-($2*interval '1 hour') AND (NULLIF($3,'')::uuid IS NULL OR target_id=NULLIF($3,'')::uuid) GROUP BY 1 ORDER BY 1`, bucket, hours, targetID)
+	points, err := a.db.Trends(c, bucket, hours, targetID)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-	defer rows.Close()
 	out := []gin.H{}
-	for rows.Next() {
-		var at time.Time
-		var total, pass, fail int
-		var latency float64
-		_ = rows.Scan(&at, &total, &pass, &latency, &fail)
-		out = append(out, gin.H{"at": at, "uptime_percent": float64(pass) * 100 / float64(total), "average_latency_ms": int(latency), "failed": fail})
+	for _, p := range points {
+		out = append(out, gin.H{"at": p.At, "uptime_percent": float64(p.Passed) * 100 / float64(p.Total), "average_latency_ms": int(p.AverageLatencyMS), "failed": p.Failed})
 	}
 	c.JSON(200, gin.H{"hours": hours, "target_id": targetID, "points": out})
 }
@@ -2177,17 +1666,10 @@ func (a *App) analyticsLayers(c *gin.Context) {
 			return
 		}
 	}
-	rows, err := a.pg.Query(c, `SELECT p.layer,COUNT(*) FROM probe_results p JOIN probe_runs r ON r.id=p.run_id WHERE p.status='fail' AND r.started_at>=now()-($1*interval '1 hour') AND (NULLIF($2,'')::uuid IS NULL OR r.target_id=NULLIF($2,'')::uuid) GROUP BY p.layer ORDER BY p.layer`, hours, targetID)
+	counts, err := a.db.LayerFailures(c, hours, targetID)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
-	}
-	defer rows.Close()
-	counts := map[int]int{1: 0, 2: 0, 3: 0, 4: 0}
-	for rows.Next() {
-		var layer, count int
-		_ = rows.Scan(&layer, &count)
-		counts[layer] = count
 	}
 	names := map[int]string{1: "L1 Connectivity", 2: "L2 Authentication", 3: "L3 Contract", 4: "L4 Data"}
 	out := []gin.H{}
@@ -2201,15 +1683,12 @@ func (a *App) getSLO(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var target float64
-	var window int
-	err := a.pg.QueryRow(c, `SELECT target_uptime_percent,window_hours FROM slo_targets WHERE target_id=$1`, id).Scan(&target, &window)
+	target, window, err := a.db.SLO(c, id)
 	if err != nil {
 		c.JSON(404, gin.H{"error": "SLO not configured"})
 		return
 	}
-	var total, passed int
-	_ = a.pg.QueryRow(c, `SELECT COUNT(*),COUNT(*) FILTER (WHERE overall_status='pass') FROM probe_runs WHERE target_id=$1 AND started_at >= now() - ($2 * interval '1 hour')`, id, window).Scan(&total, &passed)
+	total, passed := a.db.RunCounts(c, id, window)
 	failed := total - passed
 	actual := float64(0)
 	if total > 0 {
@@ -2235,7 +1714,7 @@ func (a *App) putSLO(c *gin.Context) {
 		c.JSON(404, gin.H{"error": "target not found"})
 		return
 	}
-	_, err := a.pg.Exec(c, `INSERT INTO slo_targets(target_id,target_uptime_percent,window_hours,updated_at) VALUES($1,$2,$3,now()) ON CONFLICT(target_id) DO UPDATE SET target_uptime_percent=EXCLUDED.target_uptime_percent,window_hours=EXCLUDED.window_hours,updated_at=now()`, id, in.TargetUptimePercent, in.WindowHours)
+	err := a.db.UpsertSLO(c, id, in.TargetUptimePercent, in.WindowHours)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -2280,8 +1759,7 @@ func (a *App) createAlertRule(c *gin.Context) {
 		c.JSON(503, gin.H{"error": "secure alert storage is unavailable; configure ALERT_WEBHOOK_ENCRYPTION_KEY"})
 		return
 	}
-	var id uuid.UUID
-	err = a.pg.QueryRow(c, `INSERT INTO alert_rules(target_id,name,min_failure_count,webhook_url,email_to,enabled) VALUES($1,$2,$3,$4,$5,$6) RETURNING id`, targetID, strings.TrimSpace(in.Name), in.MinFailureCount, encryptedWebhook, strings.TrimSpace(in.EmailTo), in.Enabled).Scan(&id)
+	id, err := a.db.CreateAlertRule(c, targetID, strings.TrimSpace(in.Name), in.MinFailureCount, encryptedWebhook, strings.TrimSpace(in.EmailTo), in.Enabled)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -2293,12 +1771,12 @@ func (a *App) deleteAlertRule(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tag, err := a.pg.Exec(c, `DELETE FROM alert_rules WHERE id=$1`, id)
+	deleted, err := a.db.DeleteAlertRule(c, id)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if deleted == 0 {
 		c.JSON(404, gin.H{"error": "alert rule not found"})
 		return
 	}
@@ -2345,8 +1823,7 @@ func (a *App) deploymentWebhook(c *gin.Context) {
 	if in.Source == "" {
 		in.Source = "github"
 	}
-	_, err = a.pg.Exec(c, `INSERT INTO deployment_events(target_id,version,deployed_by,deployed_at,source,delivery_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (delivery_id) DO NOTHING`, tid, in.Version, in.DeployedBy, in.DeployedAt, in.Source, in.DeliveryID)
-	if err != nil {
+	if err = a.db.RecordDeployment(c, tid, in.Version, in.DeployedBy, in.DeployedAt, in.Source, in.DeliveryID); err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}

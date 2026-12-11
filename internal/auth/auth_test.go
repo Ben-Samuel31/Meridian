@@ -29,7 +29,9 @@ func (f *fakeStore) ActiveAPIToken(_ context.Context, hash string) (APIToken, er
 	}
 	return t, nil
 }
-func (f *fakeStore) TouchAPIToken(_ context.Context, id uuid.UUID) { f.touchedTokens = append(f.touchedTokens, id) }
+func (f *fakeStore) TouchAPIToken(_ context.Context, id uuid.UUID) {
+	f.touchedTokens = append(f.touchedTokens, id)
+}
 func (f *fakeStore) ActiveSessionUser(_ context.Context, sid, uid uuid.UUID) (string, string, error) {
 	if f.sessions[sid] != uid {
 		return "", "", errors.New("no rows")

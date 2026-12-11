@@ -103,4 +103,32 @@ databases.
 Why: faking a database driver tests the fake, not the SQL. The packages above
 the stores (probe, auth, alert, incident, scheduler, api) are tested with
 in-memory fakes of their own small interfaces, which is where the logic is.
-Each test database (or Mongo database name) is unique and dropped afterwards.
+The Mongo test uses a unique database name and drops it afterwards; the
+PostgreSQL tests use uniquely named rows and delete what they create.
+
+## D10. One PostgreSQL store; record types in `internal/store`
+
+All SQL now lives in `internal/store/postgres` (one `Store` over the pgx
+pool), split by area: auth, probes, incidents/alerts, agents/workflows,
+analytics. The migration moved to `internal/store/postgres/migrations` and is
+embedded there; startup calls `Migrate` and `SeedAdmin` as before.
+Plain record types the API lists (users, sessions, tokens, incidents...) live
+in `internal/store`, which imports nothing but `uuid`, so the API and tests
+can use them without pulling in a database driver.
+
+The store implements the small interfaces the other packages declare
+(`probe.BaselineStore`, `auth.Store`, `alert.Store`, `incident.Store`,
+`scheduler.Source`), so the temporary adapters in `main.go` are gone.
+
+Choices made to keep behaviour identical:
+- Every query is byte-for-byte the old one, with the same error handling: a
+  list that skipped rows that failed to scan still skips them, and the
+  "best effort" reads used by the overview still yield empty results on error.
+- Two cases that the handlers told apart by inspecting SQL state are now
+  sentinel errors: `store.ErrDuplicateTargetName` (409
+  `duplicate_target_name`) and `store.ErrResetTokenInvalid` (400 "reset link
+  is invalid or expired").
+- Enabling MFA used to generate recovery codes inside the database
+  transaction. The codes are now generated first and the store writes them in
+  one transaction. Same responses; the transaction is just shorter.
+- Verified with the golden-master transcript (146 requests): identical.

@@ -26,7 +26,9 @@ type fakeStore struct {
 func (f *fakeStore) IncidentFailureCount(context.Context, uuid.UUID) (uuid.UUID, int, error) {
 	return uuid.New(), f.count, nil
 }
-func (f *fakeStore) RulesForFailure(context.Context, uuid.UUID, int) ([]Rule, error) { return f.rules, nil }
+func (f *fakeStore) RulesForFailure(context.Context, uuid.UUID, int) ([]Rule, error) {
+	return f.rules, nil
+}
 func (f *fakeStore) Rule(_ context.Context, id uuid.UUID) (Rule, error) {
 	for _, r := range f.rules {
 		if r.ID == id {
