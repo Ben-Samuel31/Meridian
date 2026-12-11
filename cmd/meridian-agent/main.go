@@ -11,10 +11,14 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/meridian-observability/meridian/internal/probe"
 )
 
 type target struct { ID string `json:"id"`; Name string `json:"name"`; BaseURL string `json:"base_url"`; Type string `json:"type"`; Schedule int `json:"schedule_interval_seconds"` }
-type assertion struct { Field, Rule string `json:"field" json:"rule"`; Value any `json:"value"` }
+// assertion is the server's L4 rule type, shared so the JSON field names
+// cannot drift between server and agent.
+type assertion = probe.Assertion
 type probeConfig struct { L1 struct { Timeout int `json:"timeout_ms"` } `json:"l1"`; L2 struct { AuthType string `json:"auth_type"`; TokenEnvVar string `json:"token_env_var"`; HeaderName string `json:"header_name"`; Expected int `json:"expected_status"` } `json:"l2"`; L3 struct { Method string `json:"method"`; Path string `json:"path"`; Query string `json:"query"`; Expected int `json:"expected_status"` } `json:"l3"`; L4 struct { Assertions []assertion `json:"assertions"` } `json:"l4"` }
 type assignment struct { Target target `json:"target"`; Config probeConfig `json:"config"` }
 type assignmentsResponse struct { Assignments []assignment `json:"assignments"` }
@@ -38,4 +42,17 @@ func endpoint(t target,c probeConfig)string{return strings.TrimRight(t.BaseURL,"
 func call(t target,c probeConfig)(*http.Response,map[string]any,error){method:=c.L3.Method;if method==""{method="GET"};var body []byte;if t.Type=="graphql"&&c.L3.Query!=""{method="POST";body,_=json.Marshal(map[string]string{"query":c.L3.Query})};req,e:=http.NewRequest(method,endpoint(t,c),bytes.NewReader(body));if e!=nil{return nil,nil,e};if len(body)>0{req.Header.Set("Content-Type","application/json")};if c.L2.AuthType=="bearer"{token:=os.Getenv(c.L2.TokenEnvVar);if token==""{return nil,nil,fmt.Errorf("token environment variable is not set")};header:=c.L2.HeaderName;if header==""{header="Authorization"};req.Header.Set(header,"Bearer "+token)};resp,e:=(&http.Client{Timeout:30*time.Second}).Do(req);if e!=nil{return nil,nil,e};defer resp.Body.Close();var data map[string]any;e=json.NewDecoder(resp.Body).Decode(&data);return resp,data,e}
 func auth(t target,c probeConfig)result{r:=result{Layer:2,Status:"pass",Checked:time.Now().UTC()};if c.L2.AuthType==""||c.L2.AuthType=="none"{return r};s:=time.Now();resp,_,e:=call(t,c);r.Latency=int(time.Since(s).Milliseconds());if e!=nil{r.Status="fail";r.Error="auth request failed: "+e.Error();return r};expected:=c.L2.Expected;if expected==0{expected=200};if resp.StatusCode!=expected{r.Status="fail";r.Error=fmt.Sprintf("expected auth status %d, got %d",expected,resp.StatusCode)};return r}
 func contract(t target,c probeConfig)(result,map[string]any){s:=time.Now();r:=result{Layer:3,Status:"pass",Checked:s.UTC()};resp,data,e:=call(t,c);r.Latency=int(time.Since(s).Milliseconds());if e!=nil{r.Status="fail";r.Error="contract request failed: "+e.Error();return r,nil};expected:=c.L3.Expected;if expected==0{expected=200};if resp.StatusCode!=expected{r.Status="fail";r.Error=fmt.Sprintf("expected status %d, got %d",expected,resp.StatusCode)};return r,data}
-func dataAssertions(c probeConfig,data map[string]any)result{r:=result{Layer:4,Status:"pass",Checked:time.Now().UTC()};for _,a:=range c.L4.Assertions{v,ok:=data[a.Field];if a.Rule=="exists"&&!ok||a.Rule=="non_empty"&&(!ok||fmt.Sprint(v)==""){r.Status="fail";r.Error="data assertion failed: "+a.Field;return r}};return r}
+// dataAssertions evaluates L4 rules exactly as the server's engine does:
+// dotted JSON paths, and an unknown rule fails rather than passing.
+func dataAssertions(c probeConfig, data map[string]any) result {
+	r := result{Layer: 4, Status: "pass", Checked: time.Now().UTC()}
+	for _, a := range c.L4.Assertions {
+		v, ok := probe.JSONPath(data, a.Field)
+		if !probe.AssertionOK(v, ok, a) {
+			r.Status = "fail"
+			r.Error = "assertion failed: " + a.Field + " " + a.Rule
+			return r
+		}
+	}
+	return r
+}

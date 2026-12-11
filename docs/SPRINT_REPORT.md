@@ -74,8 +74,8 @@ commit the new transcript was **identical** to it.
 
 - `go test ./...` passes. It also passes with `-race` and with both database
   integration suites enabled.
-- `go vet ./...` is clean for everything I changed. One warning was already
-  there before this sprint (see below).
+- `go vet ./...` is clean. The one warning that was there before this sprint
+  was fixed in a follow-up (below), and CI now runs `go vet`.
 - Frontend: `npm ci && npm run build` succeeds. Vite warns that the bundle is
   over 500 kB; that warning was already there.
 - **Docker:** plain `docker compose up --build` **fails in this sandbox**, but
@@ -94,11 +94,10 @@ commit the new transcript was **identical** to it.
 
 ## What was not finished or not done
 
-- **The existing bug in the agent was left alone.** In
-  `cmd/meridian-agent/main.go:17`, one struct field has two JSON tags
-  (`json:"field" json:"rule"`). Go uses only the first, so the `rule` key
-  from the server is never read by the agent. This is a behaviour bug outside
-  this task. `go vet` reports it. It needs its own fix and test.
+- **The existing agent bug was fixed after the refactor, as a separate
+  commit.** See "Follow-up: agent L4 assertions were never enforced" below.
+  My first description of it here was wrong. It doesn't just lose the `rule`
+  key: both `field` and `rule` are dropped.
 - **Real outbound probes were not tested here.** The sandbox blocks outbound
   connections, so every probe in the golden transcript fails at L3 in the
   same way. The L1–L4 logic is covered by unit tests against local test
@@ -153,3 +152,48 @@ commit the new transcript was **identical** to it.
 9. **Database tests are opt-in integration tests.** Faking the SQL driver
    would only test the fake. Logic is tested with fakes one layer up; the SQL
    is tested against real databases when they are available.
+
+## Follow-up: agent L4 assertions were never enforced
+
+**Symptom.** Private agents always reported layer 4 (data assertions) as
+passing. A target assigned to an agent could return the wrong data and still
+show green, with nothing in the logs.
+
+**Root cause.** In `cmd/meridian-agent/main.go` the assertion type was:
+
+```go
+type assertion struct { Field, Rule string `json:"field" json:"rule"`; Value any `json:"value"` }
+```
+
+- Declaring two fields on one line gives *both* the same tag string.
+- Go reads only the first `json:` key in a tag, so both fields got the JSON
+  name `field`.
+- When two fields share a JSON name, `encoding/json` silently ignores both.
+- So `Field` and `Rule` were always empty. The agent's check only failed on
+  `exists` and `non_empty`, so an empty rule always passed.
+
+**Why it went unnoticed:**
+- The agent had no tests.
+- It kept its own copy of the server's types and assertion logic.
+- CI didn't run `go vet`, which reports this exact mistake.
+
+**Fix:**
+- The agent now uses the server's `probe.Assertion` type, so field names
+  are defined once.
+- It evaluates assertions with the server's `probe.JSONPath` and
+  `probe.AssertionOK`, so agent and server give the same result. That means
+  the agent now supports dotted paths and the `equals`, `greater_than` and
+  `less_than` rules, and an unknown rule fails instead of passing.
+- New tests check that the agent decodes the server's own config JSON with
+  every field intact, that agent and server agree on each rule, and that an
+  end-to-end run against an API returning bad data reports an L4 failure. I
+  confirmed these tests fail on the old code.
+- CI now runs `go vet ./...`.
+- The agent Dockerfile copies `internal/`, because the agent now imports the
+  shared probe package. I built and ran the image to check.
+
+**Visible changes:**
+- Agent-run targets whose assertions don't hold now correctly report L4
+  failures, which may open incidents.
+- The agent's L4 error text now matches the server's
+  (`assertion failed: <field> <rule>`).

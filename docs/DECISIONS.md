@@ -178,3 +178,24 @@ Choices:
   API tokens limited to their scoped action and target, SSRF blocking on
   target creation, duplicate target names, and agents reporting only their
   assigned targets.
+
+## D13. The private agent reuses the server's assertion logic
+
+The agent had its own copies of the assertion type and the L4 rule checks.
+The type had a duplicate-tag bug that silently disabled every assertion (see
+the follow-up in SPRINT_REPORT.md). Instead of only fixing the tag, the agent
+now imports `internal/probe` and uses `probe.Assertion`, `probe.JSONPath` and
+`probe.AssertionOK`.
+
+Why: fixing only the tag would have turned the silent passes into
+mismatches. Dotted paths would fail on the agent but pass on the server, and
+`equals`, `greater_than` and `less_than` would still pass on the agent. With
+one implementation, a target gets the same verdict wherever it is probed.
+
+Trade-off: the agent image now needs the `internal/` sources at build time,
+and the binary is slightly larger. The rest of the agent's config types are
+still separate copies. A test now decodes the server's `probe.Config` JSON
+into them, so any future mismatch in field names fails CI.
+
+This is a deliberate behaviour change. Agent-run targets with failing data
+now report L4 failures, as they always should have.
