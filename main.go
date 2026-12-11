@@ -22,7 +22,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,10 +40,36 @@ import (
 
 	"github.com/meridian-observability/meridian/internal/config"
 	"github.com/meridian-observability/meridian/internal/netguard"
+	"github.com/meridian-observability/meridian/internal/probe"
 )
 
 //go:embed migrations/*.sql
 var migrations embed.FS
+
+// pgBaselines stores probe response baselines in PostgreSQL.
+type pgBaselines struct{ pg *pgxpool.Pool }
+
+func (b pgBaselines) Baseline(ctx context.Context, targetID uuid.UUID) (map[string]string, bool, error) {
+	var stored []byte
+	err := b.pg.QueryRow(ctx, `SELECT shape FROM response_baselines WHERE target_id=$1`, targetID).Scan(&stored)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	shape := map[string]string{}
+	if err := json.Unmarshal(stored, &shape); err != nil {
+		return nil, false, err
+	}
+	return shape, true, nil
+}
+
+func (b pgBaselines) SaveBaseline(ctx context.Context, targetID uuid.UUID, shape map[string]string) error {
+	encoded, _ := json.Marshal(shape)
+	_, err := b.pg.Exec(ctx, `INSERT INTO response_baselines(target_id,shape) VALUES($1,$2)`, targetID, encoded)
+	return err
+}
 
 type App struct {
 	pg               *pgxpool.Pool
@@ -53,81 +78,10 @@ type App struct {
 	client           *http.Client
 	mongoClient      *mongo.Client
 	scheduler        *Scheduler
+	engine           *probe.Engine
 	retentionMu      sync.RWMutex
 	lastRetentionAt  time.Time
 	lastRetentionErr string
-}
-
-type Target struct {
-	ID                      uuid.UUID `json:"id"`
-	Name                    string    `json:"name"`
-	BaseURL                 string    `json:"base_url"`
-	Type                    string    `json:"type"`
-	ScheduleIntervalSeconds int       `json:"schedule_interval_seconds"`
-	CreatedAt               time.Time `json:"created_at"`
-}
-
-type ProbeConfig struct {
-	TargetID string `bson:"target_id" json:"target_id"`
-	L1       struct {
-		TimeoutMS int `bson:"timeout_ms" json:"timeout_ms"`
-	} `bson:"l1" json:"l1"`
-	L2 AuthConfig     `bson:"l2" json:"l2"`
-	L3 ContractConfig `bson:"l3" json:"l3"`
-	L4 struct {
-		Assertions []Assertion `bson:"assertions" json:"assertions"`
-	} `bson:"l4" json:"l4"`
-}
-type AuthConfig struct {
-	AuthType       string `bson:"auth_type" json:"auth_type"`
-	TokenEnvVar    string `bson:"token_env_var" json:"token_env_var"`
-	HeaderName     string `bson:"header_name" json:"header_name"`
-	ExpectedStatus int    `bson:"expected_status" json:"expected_status"`
-}
-type ContractConfig struct {
-	Type           string         `bson:"type" json:"type"`
-	Method         string         `bson:"method" json:"method"`
-	Path           string         `bson:"path" json:"path"`
-	Query          string         `bson:"query" json:"query"`
-	ExpectedStatus int            `bson:"expected_status" json:"expected_status"`
-	ExpectedShape  map[string]any `bson:"expected_shape" json:"expected_shape"`
-}
-type Assertion struct {
-	Field string `bson:"field" json:"field"`
-	Rule  string `bson:"rule" json:"rule"`
-	Value any    `bson:"value,omitempty" json:"value,omitempty"`
-}
-type LayerResult struct {
-	Layer        int               `json:"layer"`
-	Status       string            `json:"status"`
-	LatencyMS    int               `json:"latency_ms"`
-	ErrorMessage string            `json:"error_message,omitempty"`
-	Diagnostics  *ProbeDiagnostics `json:"diagnostics,omitempty"`
-	CheckedAt    time.Time         `json:"checked_at"`
-}
-type ProbeDiagnostics struct {
-	ExpectedStatus   int              `json:"expected_status,omitempty"`
-	ActualStatus     int              `json:"actual_status,omitempty"`
-	ExpectedShape    map[string]any   `json:"expected_shape,omitempty"`
-	ResponsePreview  any              `json:"response_preview,omitempty"`
-	BaselineCaptured bool             `json:"baseline_captured,omitempty"`
-	BaselineChanges  []BaselineChange `json:"baseline_changes,omitempty"`
-}
-type BaselineChange struct {
-	Path   string `json:"path"`
-	Change string `json:"change"`
-	Before string `json:"before,omitempty"`
-	After  string `json:"after,omitempty"`
-}
-type RunResponse struct {
-	ID            uuid.UUID     `json:"id"`
-	TargetID      uuid.UUID     `json:"target_id"`
-	OverallStatus string        `json:"overall_status"`
-	StartedAt     time.Time     `json:"started_at"`
-	FinishedAt    time.Time     `json:"finished_at"`
-	Results       []LayerResult `json:"results"`
-	IncidentID    *uuid.UUID    `json:"incident_id,omitempty"`
-	Verdict       string        `json:"verdict,omitempty"`
 }
 
 // Alert webhook URLs often contain an unrevocable delivery token. They are
@@ -414,6 +368,7 @@ func main() {
 		panic(err)
 	}
 	app := &App{pg: pg, mongoClient: mongoClient, configs: mongoClient.Database(cfg.MongoDatabase).Collection("probe_configs"), cfg: cfg, client: netguard.NewHTTPClient()}
+	app.engine = probe.NewEngine(app.client, pgBaselines{pg})
 	if err := app.encryptLegacyAlertWebhooks(ctx); err != nil {
 		panic(err)
 	}
@@ -1139,7 +1094,7 @@ func (a *App) agentAssignments(c *gin.Context) {
 	defer rows.Close()
 	out := []gin.H{}
 	for rows.Next() {
-		var t Target
+		var t probe.Target
 		if rows.Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds) == nil {
 			cfg, err := a.getConfig(c, t.ID)
 			if err == nil {
@@ -1152,11 +1107,11 @@ func (a *App) agentAssignments(c *gin.Context) {
 func (a *App) agentRun(c *gin.Context) {
 	agentID, _ := uuid.Parse(c.GetString("agent_id"))
 	var in struct {
-		TargetID      uuid.UUID     `json:"target_id"`
-		StartedAt     time.Time     `json:"started_at"`
-		FinishedAt    time.Time     `json:"finished_at"`
-		OverallStatus string        `json:"overall_status"`
-		Results       []LayerResult `json:"results"`
+		TargetID      uuid.UUID           `json:"target_id"`
+		StartedAt     time.Time           `json:"started_at"`
+		FinishedAt    time.Time           `json:"finished_at"`
+		OverallStatus string              `json:"overall_status"`
+		Results       []probe.LayerResult `json:"results"`
 	}
 	if c.ShouldBindJSON(&in) != nil || in.TargetID == uuid.Nil || (in.OverallStatus != "pass" && in.OverallStatus != "fail") || len(in.Results) != 4 {
 		c.JSON(400, gin.H{"error": "target_id, pass/fail status, and four layer results are required"})
@@ -1851,7 +1806,7 @@ func (a *App) createTarget(c *gin.Context) {
 		c.JSON(409, gin.H{"error": fmt.Sprintf("A target named %q already exists. Choose a different name.", in.Name), "code": "duplicate_target_name"})
 		return
 	}
-	var t Target
+	var t probe.Target
 	err = tx.QueryRow(c, `INSERT INTO targets(name,base_url,type) VALUES($1,$2,$3) RETURNING id,name,base_url,type,schedule_interval_seconds,created_at`, in.Name, in.BaseURL, in.Type).Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt)
 	if err == nil {
 		err = tx.Commit(c)
@@ -1869,9 +1824,9 @@ func (a *App) listTargets(c *gin.Context) {
 		return
 	}
 	defer rows.Close()
-	out := []Target{}
+	out := []probe.Target{}
 	for rows.Next() {
-		var t Target
+		var t probe.Target
 		_ = rows.Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt)
 		out = append(out, t)
 	}
@@ -1927,8 +1882,8 @@ func (a *App) deleteTarget(c *gin.Context) {
 	}
 	c.Status(http.StatusNoContent)
 }
-func (a *App) target(ctx context.Context, id uuid.UUID) (Target, error) {
-	var t Target
+func (a *App) target(ctx context.Context, id uuid.UUID) (probe.Target, error) {
+	var t probe.Target
 	err := a.pg.QueryRow(ctx, `SELECT id,name,base_url,type,schedule_interval_seconds,created_at FROM targets WHERE id=$1`, id).Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt)
 	return t, err
 }
@@ -1944,7 +1899,7 @@ func (a *App) putSchedule(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "interval_seconds must be 0 (disabled) or at least 30"})
 		return
 	}
-	var t Target
+	var t probe.Target
 	var agentID *uuid.UUID
 	err := a.pg.QueryRow(c, `UPDATE targets SET schedule_interval_seconds=$1 WHERE id=$2 RETURNING id,name,base_url,type,schedule_interval_seconds,created_at,agent_id`, in.IntervalSeconds, id).Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt, &agentID)
 	if err != nil {
@@ -1967,7 +1922,7 @@ func (a *App) putConfig(c *gin.Context) {
 		c.JSON(404, gin.H{"error": "target not found"})
 		return
 	}
-	var cfg ProbeConfig
+	var cfg probe.Config
 	if c.ShouldBindJSON(&cfg) != nil {
 		c.JSON(400, gin.H{"error": "invalid probe configuration"})
 		return
@@ -1986,8 +1941,8 @@ func (a *App) putConfig(c *gin.Context) {
 	}
 	c.JSON(200, cfg)
 }
-func (a *App) getConfig(ctx context.Context, id uuid.UUID) (ProbeConfig, error) {
-	var cfg ProbeConfig
+func (a *App) getConfig(ctx context.Context, id uuid.UUID) (probe.Config, error) {
+	var cfg probe.Config
 	err := a.configs.FindOne(ctx, bson.M{"target_id": id.String()}).Decode(&cfg)
 	return cfg, err
 }
@@ -2023,56 +1978,22 @@ func (a *App) gate(c *gin.Context) {
 	c.JSON(status, out)
 }
 
-func (a *App) execute(ctx context.Context, targetID uuid.UUID, trigger string) (RunResponse, error) {
+func (a *App) execute(ctx context.Context, targetID uuid.UUID, trigger string) (probe.Run, error) {
 	t, err := a.target(ctx, targetID)
 	if err != nil {
-		return RunResponse{}, errors.New("target not found")
+		return probe.Run{}, errors.New("target not found")
 	}
 	cfg, err := a.getConfig(ctx, targetID)
 	if err != nil {
-		return RunResponse{}, errors.New("target configuration not found")
+		return probe.Run{}, errors.New("target configuration not found")
 	}
 	started := time.Now().UTC()
 	var runID uuid.UUID
 	err = a.pg.QueryRow(ctx, `INSERT INTO probe_runs(target_id,triggered_by,started_at,overall_status) VALUES($1,$2,$3,'running') RETURNING id`, targetID, trigger, started).Scan(&runID)
 	if err != nil {
-		return RunResponse{}, err
+		return probe.Run{}, err
 	}
-	results := []LayerResult{}
-	response := map[string]any{}
-	failed := false
-	l1 := a.l1(ctx, t, cfg)
-	results = append(results, l1)
-	if l1.Status == "fail" {
-		failed = true
-	}
-	if !failed {
-		l2 := a.l2(ctx, t, cfg)
-		results = append(results, l2)
-		if l2.Status == "fail" {
-			failed = true
-		}
-	} else {
-		results = append(results, skipped(2), skipped(3), skipped(4))
-	}
-	if len(results) == 2 && !failed {
-		l3, data := a.l3(ctx, t, cfg)
-		results = append(results, l3)
-		response = data
-		if l3.Status == "fail" {
-			failed = true
-		}
-	}
-	if len(results) == 3 && !failed {
-		l4 := a.l4(cfg, response)
-		results = append(results, l4)
-		if l4.Status == "fail" {
-			failed = true
-		}
-	}
-	for len(results) < 4 {
-		results = append(results, skipped(len(results)+1))
-	}
+	results, failed := a.engine.Run(ctx, t, cfg)
 	for _, r := range results {
 		var diagnostics any
 		if r.Diagnostics != nil {
@@ -2081,7 +2002,7 @@ func (a *App) execute(ctx context.Context, targetID uuid.UUID, trigger string) (
 		}
 		_, err = a.pg.Exec(ctx, `INSERT INTO probe_results(run_id,layer,status,latency_ms,error_msg,checked_at,diagnostics) VALUES($1,$2,$3,$4,$5,$6,$7)`, runID, r.Layer, r.Status, r.LatencyMS, r.ErrorMessage, r.CheckedAt, diagnostics)
 		if err != nil {
-			return RunResponse{}, err
+			return probe.Run{}, err
 		}
 	}
 	status := "pass"
@@ -2091,9 +2012,9 @@ func (a *App) execute(ctx context.Context, targetID uuid.UUID, trigger string) (
 	finished := time.Now().UTC()
 	_, err = a.pg.Exec(ctx, `UPDATE probe_runs SET finished_at=$1,overall_status=$2 WHERE id=$3`, finished, status, runID)
 	if err != nil {
-		return RunResponse{}, err
+		return probe.Run{}, err
 	}
-	out := RunResponse{ID: runID, TargetID: targetID, OverallStatus: status, StartedAt: started, FinishedAt: finished, Results: results}
+	out := probe.Run{ID: runID, TargetID: targetID, OverallStatus: status, StartedAt: started, FinishedAt: finished, Results: results}
 	if failed {
 		for _, r := range results {
 			if r.Status == "fail" {
@@ -2111,200 +2032,12 @@ func (a *App) execute(ctx context.Context, targetID uuid.UUID, trigger string) (
 	}
 	return out, nil
 }
-func skipped(layer int) LayerResult {
-	return LayerResult{Layer: layer, Status: "skip", CheckedAt: time.Now().UTC()}
-}
-
-func (a *App) l1(ctx context.Context, t Target, cfg ProbeConfig) LayerResult {
-	start := time.Now()
-	r := LayerResult{Layer: 1, Status: "pass", CheckedAt: start.UTC()}
-	u, err := url.Parse(t.BaseURL)
-	if err != nil {
-		r.Status = "fail"
-		r.ErrorMessage = "invalid target URL"
-		return r
-	}
-	if err := netguard.ValidateURL(u); err != nil {
-		r.Status = "fail"
-		r.ErrorMessage = "connectivity blocked by outbound security policy: " + err.Error()
-		return r
-	}
-	host := u.Hostname()
-	port := u.Port()
-	if port == "" {
-		if u.Scheme == "https" {
-			port = "443"
-		} else {
-			port = "80"
-		}
-	}
-	timeout := time.Duration(cfg.L1.TimeoutMS) * time.Millisecond
-	if timeout == 0 {
-		timeout = 3 * time.Second
-	}
-	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
-	r.LatencyMS = int(time.Since(start).Milliseconds())
-	if err != nil {
-		r.Status = "fail"
-		r.ErrorMessage = "connectivity failed: " + err.Error()
-		return r
-	}
-	_ = conn.Close()
-	return r
-}
-func (a *App) l2(ctx context.Context, t Target, cfg ProbeConfig) LayerResult {
-	start := time.Now()
-	r := LayerResult{Layer: 2, Status: "pass", CheckedAt: start.UTC()}
-	if cfg.L2.AuthType == "" || cfg.L2.AuthType == "none" {
-		r.ErrorMessage = "auth check not configured"
-		return r
-	}
-	resp, _, err := a.request(ctx, t, cfg)
-	r.LatencyMS = int(time.Since(start).Milliseconds())
-	if err != nil {
-		r.Status = "fail"
-		r.ErrorMessage = "auth request failed: " + err.Error()
-		return r
-	}
-	defer resp.Body.Close()
-	expected := cfg.L2.ExpectedStatus
-	if expected == 0 {
-		expected = 200
-	}
-	if resp.StatusCode != expected {
-		r.Status = "fail"
-		r.ErrorMessage = fmt.Sprintf("expected auth status %d, got %d", expected, resp.StatusCode)
-	}
-	return r
-}
-func (a *App) l3(ctx context.Context, t Target, cfg ProbeConfig) (LayerResult, map[string]any) {
-	start := time.Now()
-	r := LayerResult{Layer: 3, Status: "pass", CheckedAt: start.UTC()}
-	expected := cfg.L3.ExpectedStatus
-	if expected == 0 {
-		expected = 200
-	}
-	resp, body, err := a.request(ctx, t, cfg)
-	r.LatencyMS = int(time.Since(start).Milliseconds())
-	if err != nil {
-		r.Status = "fail"
-		r.ErrorMessage = "contract request failed: " + err.Error()
-		r.Diagnostics = contractDiagnostics(expected, 0, cfg.L3.ExpectedShape, nil)
-		return r, nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != expected {
-		r.Status = "fail"
-		r.ErrorMessage = fmt.Sprintf("expected status %d, got %d", expected, resp.StatusCode)
-		r.Diagnostics = contractDiagnostics(expected, resp.StatusCode, cfg.L3.ExpectedShape, body)
-		return r, nil
-	}
-	var data map[string]any
-	if err := json.Unmarshal(body, &data); err != nil {
-		r.Status = "fail"
-		r.ErrorMessage = "response is not valid JSON"
-		r.Diagnostics = contractDiagnostics(expected, resp.StatusCode, cfg.L3.ExpectedShape, body)
-		return r, nil
-	}
-	if t.Type == "graphql" {
-		if errs, ok := data["errors"]; ok && errs != nil {
-			r.Status = "fail"
-			r.ErrorMessage = "GraphQL response contains errors"
-			r.Diagnostics = contractDiagnostics(expected, resp.StatusCode, cfg.L3.ExpectedShape, body)
-			return r, data
-		}
-		if nested, ok := data["data"].(map[string]any); ok {
-			data = nested
-		}
-	}
-	if len(cfg.L3.ExpectedShape) > 0 && !matchesShape(data, cfg.L3.ExpectedShape) {
-		r.Status = "fail"
-		r.ErrorMessage = "response does not match expected shape"
-		r.Diagnostics = contractDiagnostics(expected, resp.StatusCode, cfg.L3.ExpectedShape, body)
-	}
-	if r.Status == "pass" {
-		captured, changes, err := a.compareBaseline(ctx, t.ID, data)
-		if err == nil && (captured || len(changes) > 0) {
-			r.Diagnostics = &ProbeDiagnostics{BaselineCaptured: captured, BaselineChanges: changes}
-		}
-	}
-	return r, data
-}
-func responseShape(value any) map[string]string {
-	out := map[string]string{}
-	var walk func(any, string)
-	walk = func(item any, path string) {
-		switch value := item.(type) {
-		case map[string]any:
-			if path != "" {
-				out[path] = "object"
-			}
-			for key, child := range value {
-				next := key
-				if path != "" {
-					next = path + "." + key
-				}
-				walk(child, next)
-			}
-		case []any:
-			out[path] = "array"
-			if len(value) > 0 {
-				walk(value[0], path+"[]")
-			}
-		case string:
-			out[path] = "string"
-		case float64:
-			out[path] = "number"
-		case bool:
-			out[path] = "boolean"
-		case nil:
-			out[path] = "null"
-		default:
-			out[path] = fmt.Sprintf("%T", item)
-		}
-	}
-	walk(value, "")
-	return out
-}
-func (a *App) compareBaseline(ctx context.Context, targetID uuid.UUID, response map[string]any) (bool, []BaselineChange, error) {
-	current := responseShape(response)
-	var stored []byte
-	err := a.pg.QueryRow(ctx, `SELECT shape FROM response_baselines WHERE target_id=$1`, targetID).Scan(&stored)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			shape, _ := json.Marshal(current)
-			_, insertErr := a.pg.Exec(ctx, `INSERT INTO response_baselines(target_id,shape) VALUES($1,$2)`, targetID, shape)
-			return insertErr == nil, nil, insertErr
-		}
-		return false, nil, err
-	}
-	baseline := map[string]string{}
-	if err := json.Unmarshal(stored, &baseline); err != nil {
-		return false, nil, err
-	}
-	changes := []BaselineChange{}
-	for path, before := range baseline {
-		if after, ok := current[path]; !ok {
-			changes = append(changes, BaselineChange{Path: path, Change: "removed", Before: before})
-		} else if after != before {
-			changes = append(changes, BaselineChange{Path: path, Change: "type_changed", Before: before, After: after})
-		}
-	}
-	for path, after := range current {
-		if _, ok := baseline[path]; !ok {
-			changes = append(changes, BaselineChange{Path: path, Change: "added", After: after})
-		}
-	}
-	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
-	return false, changes, nil
-}
 func (a *App) pauseTarget(c *gin.Context) {
 	id, ok := parseID(c)
 	if !ok {
 		return
 	}
-	var t Target
+	var t probe.Target
 	err := a.pg.QueryRow(c, `UPDATE targets SET schedule_interval_seconds=0 WHERE id=$1 RETURNING id,name,base_url,type,schedule_interval_seconds,created_at`, id).Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt)
 	if err != nil {
 		c.JSON(404, gin.H{"error": "target not found"})
@@ -2313,184 +2046,6 @@ func (a *App) pauseTarget(c *gin.Context) {
 	a.scheduler.Pause(id)
 	c.JSON(200, t)
 }
-func contractDiagnostics(expectedStatus, actualStatus int, expectedShape map[string]any, body []byte) *ProbeDiagnostics {
-	return &ProbeDiagnostics{ExpectedStatus: expectedStatus, ActualStatus: actualStatus, ExpectedShape: expectedShape, ResponsePreview: safeResponsePreview(body)}
-}
-func safeResponsePreview(body []byte) any {
-	const maxPreviewBytes = 12 * 1024
-	if len(body) > maxPreviewBytes {
-		body = body[:maxPreviewBytes]
-	}
-	var value any
-	if json.Unmarshal(body, &value) == nil {
-		return redactValue(value)
-	}
-	return "[non-JSON response preview omitted]"
-}
-func redactValue(value any) any {
-	switch v := value.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(v))
-		for key, item := range v {
-			lower := strings.ToLower(key)
-			if strings.Contains(lower, "password") || strings.Contains(lower, "secret") || strings.Contains(lower, "token") || strings.Contains(lower, "authorization") || strings.Contains(lower, "api_key") || strings.Contains(lower, "apikey") || strings.Contains(lower, "cookie") || strings.Contains(lower, "credential") {
-				out[key] = "[redacted]"
-				continue
-			}
-			out[key] = redactValue(item)
-		}
-		return out
-	case []any:
-		out := make([]any, len(v))
-		for i, item := range v {
-			out[i] = redactValue(item)
-		}
-		return out
-	default:
-		return value
-	}
-}
-func (a *App) request(ctx context.Context, t Target, cfg ProbeConfig) (*http.Response, []byte, error) {
-	endpoint := strings.TrimRight(t.BaseURL, "/")
-	if cfg.L3.Path != "" {
-		endpoint += "/" + strings.TrimLeft(cfg.L3.Path, "/")
-	}
-	parsedEndpoint, err := url.Parse(endpoint)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := netguard.ValidateURL(parsedEndpoint); err != nil {
-		return nil, nil, errors.New("outbound request blocked by security policy: " + err.Error())
-	}
-	method := cfg.L3.Method
-	if method == "" {
-		method = http.MethodGet
-	}
-	var reader io.Reader
-	if t.Type == "graphql" {
-		method = http.MethodPost
-		b, _ := json.Marshal(map[string]string{"query": cfg.L3.Query})
-		reader = strings.NewReader(string(b))
-	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
-	if err != nil {
-		return nil, nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-	if t.Type == "graphql" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if cfg.L2.AuthType == "bearer" || cfg.L2.AuthType == "header" {
-		token := os.Getenv(cfg.L2.TokenEnvVar)
-		if token == "" {
-			return nil, nil, errors.New("configured token environment variable is empty")
-		}
-		if cfg.L2.AuthType == "bearer" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		} else {
-			header := cfg.L2.HeaderName
-			if header == "" {
-				return nil, nil, errors.New("header_name is required for header authentication")
-			}
-			req.Header.Set(header, token)
-		}
-	}
-	resp, err := a.client.Do(req)
-	if err != nil {
-		return nil, nil, err
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	if err != nil {
-		resp.Body.Close()
-		return nil, nil, err
-	}
-	resp.Body.Close()
-	resp.Body = io.NopCloser(strings.NewReader(string(body)))
-	return resp, body, nil
-}
-func (a *App) l4(cfg ProbeConfig, data map[string]any) LayerResult {
-	r := LayerResult{Layer: 4, Status: "pass", CheckedAt: time.Now().UTC()}
-	for _, as := range cfg.L4.Assertions {
-		v, ok := jsonPath(data, as.Field)
-		if !assertionOK(v, ok, as) {
-			r.Status = "fail"
-			r.ErrorMessage = "assertion failed: " + as.Field + " " + as.Rule
-			break
-		}
-	}
-	return r
-}
-func matchesShape(data map[string]any, shape map[string]any) bool {
-	for k, want := range shape {
-		got, ok := data[k]
-		if !ok {
-			return false
-		}
-		if nested, ok := want.(map[string]any); ok {
-			m, ok := got.(map[string]any)
-			if !ok || !matchesShape(m, nested) {
-				return false
-			}
-		} else if typ, ok := want.(string); ok && typ != "" {
-			if typ == "string" {
-				if _, ok := got.(string); !ok {
-					return false
-				}
-			}
-			if typ == "number" {
-				switch got.(type) {
-				case float64, float32, int, int64:
-				default:
-					return false
-				}
-			}
-			if typ == "boolean" {
-				if _, ok := got.(bool); !ok {
-					return false
-				}
-			}
-		}
-	}
-	return true
-}
-func jsonPath(data map[string]any, path string) (any, bool) {
-	var cur any = data
-	for _, p := range strings.Split(path, ".") {
-		m, ok := cur.(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		cur, ok = m[p]
-		if !ok {
-			return nil, false
-		}
-	}
-	return cur, true
-}
-func assertionOK(v any, exists bool, a Assertion) bool {
-	switch a.Rule {
-	case "exists":
-		return exists
-	case "non_empty":
-		if !exists {
-			return false
-		}
-		s, ok := v.(string)
-		return ok && strings.TrimSpace(s) != ""
-	case "equals":
-		return exists && fmt.Sprint(v) == fmt.Sprint(a.Value)
-	case "greater_than":
-		f, e := strconv.ParseFloat(fmt.Sprint(v), 64)
-		w, e2 := strconv.ParseFloat(fmt.Sprint(a.Value), 64)
-		return e == nil && e2 == nil && f > w
-	case "less_than":
-		f, e := strconv.ParseFloat(fmt.Sprint(v), 64)
-		w, e2 := strconv.ParseFloat(fmt.Sprint(a.Value), 64)
-		return e == nil && e2 == nil && f < w
-	}
-	return false
-}
-
 func (a *App) attribute(ctx context.Context, targetID, runID uuid.UUID, layer int) (uuid.UUID, string, error) {
 	classes := map[int]string{1: "network", 2: "auth", 3: "contract", 4: "data"}
 	class := classes[layer]
@@ -2529,9 +2084,9 @@ func (a *App) listRuns(c *gin.Context) {
 		return
 	}
 	defer rows.Close()
-	out := []RunResponse{}
+	out := []probe.Run{}
 	for rows.Next() {
-		var r RunResponse
+		var r probe.Run
 		_ = rows.Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, &r.FinishedAt)
 		out = append(out, r)
 	}
@@ -2542,7 +2097,7 @@ func (a *App) getRun(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var r RunResponse
+	var r probe.Run
 	err := a.pg.QueryRow(c, `SELECT id,target_id,overall_status,started_at,finished_at FROM probe_runs WHERE id=$1`, id).Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, &r.FinishedAt)
 	if err != nil {
 		c.JSON(404, gin.H{"error": "run not found"})
@@ -2551,7 +2106,7 @@ func (a *App) getRun(c *gin.Context) {
 	rows, _ := a.pg.Query(c, `SELECT layer,status,latency_ms,COALESCE(error_msg,''),checked_at,COALESCE(diagnostics,'{}'::jsonb) FROM probe_results WHERE run_id=$1 ORDER BY layer`, id)
 	defer rows.Close()
 	for rows.Next() {
-		var x LayerResult
+		var x probe.LayerResult
 		var diagnostics []byte
 		_ = rows.Scan(&x.Layer, &x.Status, &x.LatencyMS, &x.ErrorMessage, &x.CheckedAt, &diagnostics)
 		if len(diagnostics) > 0 && string(diagnostics) != "null" {
@@ -2914,10 +2469,10 @@ func (a *App) overview(c *gin.Context) {
 		return
 	}
 
-	meta := map[uuid.UUID]Target{}
+	meta := map[uuid.UUID]probe.Target{}
 	if rows, err := a.pg.Query(c, `SELECT id,type,base_url FROM targets`); err == nil {
 		for rows.Next() {
-			var t Target
+			var t probe.Target
 			if rows.Scan(&t.ID, &t.Type, &t.BaseURL) == nil {
 				meta[t.ID] = t
 			}
