@@ -42,13 +42,12 @@ type App struct {
 	client           *http.Client
 	mongo            *mongostore.Store
 	scheduler        *scheduler.Scheduler
-	engine           *probe.Engine
+	probes           *probe.Service
 	authn            *auth.Service
 	oidc             *auth.OIDC
 	alerts           *alert.Dispatcher
 	webhooks         alert.WebhookCipher
 	mailer           *alert.Mailer
-	incidents        *incident.Service
 	retentionMu      sync.RWMutex
 	lastRetentionAt  time.Time
 	lastRetentionErr string
@@ -73,17 +72,17 @@ func main() {
 		panic(err)
 	}
 	app := &App{db: db, mongo: mongo, cfg: cfg, client: netguard.NewHTTPClient()}
-	app.engine = probe.NewEngine(app.client, db)
 	app.authn = auth.NewService(db, auth.NewSigner(cfg.JWTSecret), cfg.MFAEncryptionKey, cfg.SessionHours)
 	app.oidc = auth.NewOIDC(auth.OIDCConfig{AuthURL: cfg.OIDCAuthURL, TokenURL: cfg.OIDCTokenURL, UserInfoURL: cfg.OIDCUserInfoURL, ClientID: cfg.OIDCClientID, ClientSecret: cfg.OIDCClientSecret, RedirectURL: cfg.OIDCRedirectURL}, app.client)
 	app.webhooks = alert.NewWebhookCipher(cfg.AlertWebhookEncryptionKey)
 	app.mailer = alert.NewMailer(alert.SMTPConfig{Host: cfg.SMTPHost, Port: cfg.SMTPPort, Username: cfg.SMTPUsername, Password: cfg.SMTPPassword, From: cfg.SMTPFrom})
 	app.alerts = alert.NewDispatcher(db, app.client, app.webhooks, app.mailer)
-	app.incidents = incident.NewService(db, app.alerts)
+	incidents := incident.NewService(db, app.alerts)
+	app.probes = probe.NewService(probe.NewEngine(app.client, db), db, mongo, incidents)
 	if err := app.alerts.EncryptPlaintextWebhooks(ctx); err != nil {
 		panic(err)
 	}
-	app.scheduler = scheduler.New(ctx, func(ctx context.Context, targetID uuid.UUID) { _, _ = app.execute(ctx, targetID, "scheduler") })
+	app.scheduler = scheduler.New(ctx, func(ctx context.Context, targetID uuid.UUID) { _, _ = app.probes.Execute(ctx, targetID, "scheduler") })
 	if err := app.scheduler.Start(db); err != nil {
 		panic(err)
 	}
@@ -638,32 +637,10 @@ func (a *App) agentRun(c *gin.Context) {
 		c.JSON(403, gin.H{"error": "target is not assigned to this agent"})
 		return
 	}
-	if in.StartedAt.IsZero() {
-		in.StartedAt = time.Now().UTC()
-	}
-	if in.FinishedAt.IsZero() {
-		in.FinishedAt = time.Now().UTC()
-	}
-	runID, err := a.db.InsertCompletedRun(c, in.TargetID, "agent:"+agentID.String(), in.StartedAt, in.FinishedAt, in.OverallStatus)
+	runID, err := a.probes.RecordAgentRun(c, probe.AgentRun{AgentID: agentID, TargetID: in.TargetID, StartedAt: in.StartedAt, FinishedAt: in.FinishedAt, OverallStatus: in.OverallStatus, Results: in.Results})
 	if err != nil {
-		c.JSON(500, gin.H{"error": "could not record agent run"})
+		c.JSON(500, gin.H{"error": err.Error()})
 		return
-	}
-	for _, result := range in.Results {
-		if err := a.db.SaveResult(c, runID, result); err != nil {
-			c.JSON(500, gin.H{"error": "could not record agent result"})
-			return
-		}
-	}
-	if in.OverallStatus == "fail" {
-		for _, result := range in.Results {
-			if result.Status == "fail" {
-				_, _, _ = a.incidents.RecordFailure(c, in.TargetID, runID, result.Layer)
-				break
-			}
-		}
-	} else {
-		a.incidents.RecordRecovery(c, in.TargetID, in.FinishedAt)
 	}
 	a.db.TouchAgent(c, agentID)
 	c.JSON(201, gin.H{"id": runID})
@@ -1287,7 +1264,7 @@ func (a *App) runProbe(c *gin.Context) {
 	if !ok {
 		return
 	}
-	out, err := a.execute(c, id, "manual")
+	out, err := a.probes.Execute(c, id, "manual")
 	if err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
@@ -1301,7 +1278,7 @@ func (a *App) gate(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(c, 30*time.Second)
 	defer cancel()
-	out, err := a.execute(ctx, id, "ci_gate")
+	out, err := a.probes.Execute(ctx, id, "ci_gate")
 	if err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
@@ -1313,51 +1290,6 @@ func (a *App) gate(c *gin.Context) {
 	c.JSON(status, out)
 }
 
-func (a *App) execute(ctx context.Context, targetID uuid.UUID, trigger string) (probe.Run, error) {
-	t, err := a.target(ctx, targetID)
-	if err != nil {
-		return probe.Run{}, errors.New("target not found")
-	}
-	cfg, err := a.mongo.Config(ctx, targetID)
-	if err != nil {
-		return probe.Run{}, errors.New("target configuration not found")
-	}
-	started := time.Now().UTC()
-	runID, err := a.db.StartRun(ctx, targetID, trigger, started)
-	if err != nil {
-		return probe.Run{}, err
-	}
-	results, failed := a.engine.Run(ctx, t, cfg)
-	for _, r := range results {
-		if err = a.db.SaveResult(ctx, runID, r); err != nil {
-			return probe.Run{}, err
-		}
-	}
-	status := "pass"
-	if failed {
-		status = "fail"
-	}
-	finished := time.Now().UTC()
-	if err = a.db.FinishRun(ctx, runID, finished, status); err != nil {
-		return probe.Run{}, err
-	}
-	out := probe.Run{ID: runID, TargetID: targetID, OverallStatus: status, StartedAt: started, FinishedAt: finished, Results: results}
-	if failed {
-		for _, r := range results {
-			if r.Status == "fail" {
-				iid, verdict, e := a.incidents.RecordFailure(ctx, targetID, runID, r.Layer)
-				if e == nil {
-					out.IncidentID = &iid
-					out.Verdict = verdict
-				}
-				break
-			}
-		}
-	} else {
-		a.incidents.RecordRecovery(ctx, targetID, finished)
-	}
-	return out, nil
-}
 func (a *App) pauseTarget(c *gin.Context) {
 	id, ok := parseID(c)
 	if !ok {

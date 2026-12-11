@@ -1,0 +1,167 @@
+package probe
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type fakeRuns struct {
+	targets  map[uuid.UUID]Target
+	started  []string
+	results  map[uuid.UUID][]LayerResult
+	finished map[uuid.UUID]string
+	saveErr  error
+}
+
+func newFakeRuns() *fakeRuns {
+	return &fakeRuns{targets: map[uuid.UUID]Target{}, results: map[uuid.UUID][]LayerResult{}, finished: map[uuid.UUID]string{}}
+}
+
+func (f *fakeRuns) Target(_ context.Context, id uuid.UUID) (Target, error) {
+	t, ok := f.targets[id]
+	if !ok {
+		return Target{}, errors.New("no rows")
+	}
+	return t, nil
+}
+func (f *fakeRuns) StartRun(_ context.Context, _ uuid.UUID, trigger string, _ time.Time) (uuid.UUID, error) {
+	f.started = append(f.started, trigger)
+	return uuid.New(), nil
+}
+func (f *fakeRuns) SaveResult(_ context.Context, runID uuid.UUID, r LayerResult) error {
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	f.results[runID] = append(f.results[runID], r)
+	return nil
+}
+func (f *fakeRuns) FinishRun(_ context.Context, runID uuid.UUID, _ time.Time, status string) error {
+	f.finished[runID] = status
+	return nil
+}
+func (f *fakeRuns) InsertCompletedRun(_ context.Context, _ uuid.UUID, trigger string, _, _ time.Time, status string) (uuid.UUID, error) {
+	f.started = append(f.started, trigger)
+	id := uuid.New()
+	f.finished[id] = status
+	return id, nil
+}
+
+type fakeConfigs map[uuid.UUID]Config
+
+func (f fakeConfigs) Config(_ context.Context, id uuid.UUID) (Config, error) {
+	c, ok := f[id]
+	if !ok {
+		return Config{}, errors.New("no documents")
+	}
+	return c, nil
+}
+
+type fakeIncidents struct {
+	failures   []int
+	recoveries int
+}
+
+func (f *fakeIncidents) RecordFailure(_ context.Context, _, _ uuid.UUID, layer int) (uuid.UUID, string, error) {
+	f.failures = append(f.failures, layer)
+	return uuid.New(), "deploy_regression", nil
+}
+func (f *fakeIncidents) RecordRecovery(context.Context, uuid.UUID, time.Time) { f.recoveries++ }
+
+type fakeRunner []LayerResult
+
+func (f fakeRunner) Run(context.Context, Target, Config) ([]LayerResult, bool) {
+	failed := false
+	for _, r := range f {
+		failed = failed || r.Status == StatusFail
+	}
+	return f, failed
+}
+
+func layers(statuses ...string) []LayerResult {
+	out := []LayerResult{}
+	for i, s := range statuses {
+		out = append(out, LayerResult{Layer: i + 1, Status: s})
+	}
+	return out
+}
+
+func setup(runner Runner) (*Service, *fakeRuns, *fakeIncidents, uuid.UUID) {
+	id := uuid.New()
+	runs := newFakeRuns()
+	runs.targets[id] = Target{ID: id, BaseURL: "https://example.com"}
+	inc := &fakeIncidents{}
+	return NewService(runner, runs, fakeConfigs{id: {}}, inc), runs, inc, id
+}
+
+func TestExecuteFailureOpensIncidentForFirstFailedLayer(t *testing.T) {
+	svc, runs, inc, id := setup(fakeRunner(layers(StatusPass, StatusFail, StatusSkip, StatusSkip)))
+	run, err := svc.Execute(context.Background(), id, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.OverallStatus != StatusFail || runs.finished[run.ID] != StatusFail {
+		t.Fatalf("status = %q, stored %q", run.OverallStatus, runs.finished[run.ID])
+	}
+	if len(runs.results[run.ID]) != 4 {
+		t.Fatalf("saved %d results, want 4", len(runs.results[run.ID]))
+	}
+	if len(inc.failures) != 1 || inc.failures[0] != 2 || inc.recoveries != 0 {
+		t.Fatalf("incidents: failures %v recoveries %d", inc.failures, inc.recoveries)
+	}
+	if run.IncidentID == nil || run.Verdict != "deploy_regression" {
+		t.Fatalf("run missing incident: %+v", run)
+	}
+	if runs.started[0] != "manual" {
+		t.Fatalf("trigger = %q", runs.started[0])
+	}
+}
+
+func TestExecutePassResolvesIncidents(t *testing.T) {
+	svc, _, inc, id := setup(fakeRunner(layers(StatusPass, StatusPass, StatusPass, StatusPass)))
+	run, err := svc.Execute(context.Background(), id, "scheduler")
+	if err != nil || run.OverallStatus != StatusPass {
+		t.Fatalf("run %+v err %v", run, err)
+	}
+	if inc.recoveries != 1 || len(inc.failures) != 0 || run.IncidentID != nil {
+		t.Fatalf("incidents: failures %v recoveries %d", inc.failures, inc.recoveries)
+	}
+}
+
+func TestExecuteErrors(t *testing.T) {
+	svc, runs, _, id := setup(fakeRunner(layers(StatusPass)))
+	if _, err := svc.Execute(context.Background(), uuid.New(), "manual"); err != ErrTargetNotFound {
+		t.Fatalf("unknown target: %v", err)
+	}
+	other := uuid.New()
+	runs.targets[other] = Target{ID: other}
+	if _, err := svc.Execute(context.Background(), other, "manual"); err != ErrConfigNotFound {
+		t.Fatalf("missing config: %v", err)
+	}
+	runs.saveErr = errors.New("disk full")
+	if _, err := svc.Execute(context.Background(), id, "manual"); err == nil || err.Error() != "disk full" {
+		t.Fatalf("save error: %v", err)
+	}
+}
+
+func TestRecordAgentRun(t *testing.T) {
+	svc, runs, inc, id := setup(nil)
+	agent := uuid.New()
+	runID, err := svc.RecordAgentRun(context.Background(), AgentRun{AgentID: agent, TargetID: id, OverallStatus: StatusFail, Results: layers(StatusPass, StatusPass, StatusFail, StatusSkip)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runs.started[0] != "agent:"+agent.String() || len(runs.results[runID]) != 4 {
+		t.Fatalf("trigger %q results %d", runs.started[0], len(runs.results[runID]))
+	}
+	if len(inc.failures) != 1 || inc.failures[0] != 3 {
+		t.Fatalf("failures %v", inc.failures)
+	}
+	runs.saveErr = errors.New("boom")
+	if _, err := svc.RecordAgentRun(context.Background(), AgentRun{AgentID: agent, TargetID: id, OverallStatus: StatusPass, Results: layers(StatusPass)}); err != ErrSaveResult {
+		t.Fatalf("save error: %v", err)
+	}
+}

@@ -132,3 +132,22 @@ Choices made to keep behaviour identical:
   transaction. The codes are now generated first and the store writes them in
   one transaction. Same responses; the transaction is just shorter.
 - Verified with the golden-master transcript (146 requests): identical.
+
+## D11. `probe.Service` owns run orchestration
+
+Running a probe used to be `App.execute`, and recording a private agent's run
+was inline in the `agentRun` handler; both wrote the run, wrote its layer
+results, then opened or resolved an incident. That sequence is now
+`probe.Service.Execute` and `probe.Service.RecordAgentRun`, which depend on
+four small interfaces (`Runner`, `RunStore`, `ConfigStore`, `Incidents`).
+
+Why: the API handlers, the CI gate and the scheduler all start runs, and the
+rule "the first failed layer opens the incident, a passing run resolves open
+incidents" should exist once and be unit-tested. The engine stays a pure
+"probe these four layers" component.
+
+Behaviour kept: the error texts "target not found" and "target configuration
+not found" (returned as 400 by `/probe` and `/gate`), and "could not record
+agent run" / "could not record agent result" (500 on the agent endpoint).
+The agent-assignment check stays in the handler because it is authorisation,
+not orchestration.
