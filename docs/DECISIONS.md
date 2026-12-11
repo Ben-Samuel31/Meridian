@@ -151,3 +151,30 @@ not found" (returned as 400 by `/probe` and `/gate`), and "could not record
 agent run" / "could not record agent result" (500 on the agent endpoint).
 The agent-assignment check stays in the handler because it is authorisation,
 not orchestration.
+
+## D12. `internal/api` owns HTTP; `cmd/meridian` only wires
+
+Routing, middleware and handlers moved to `internal/api`, split by area
+(auth, admin, agents, targets, incidents/alerts, workflows, analytics). The
+API depends on interfaces declared in `internal/api/store.go`: one `Store`
+for PostgreSQL plus `ConfigStore` (MongoDB), `Scheduler`, `Prober`,
+`AlertTester` and `Mailer`. `cmd/meridian/main.go` loads config, opens the
+stores, builds the services and starts the server. The old root `main.go`
+is gone and the Dockerfile builds `./cmd/meridian`.
+
+Choices:
+- One wide `Store` interface (about 60 methods) instead of one per handler
+  group. It mirrors one database and one implementation; splitting it would
+  add names without adding a second implementation. Tests embed the
+  interface in a fake and implement only the methods a test needs (any other
+  call panics), so the width costs nothing in tests.
+- `auth.Service` and `auth.OIDC` stay concrete. They are already testable
+  (auth.Service takes a fake `auth.Store`), and the handler tests use the
+  real service so the token, session-revocation and scope rules are tested
+  end to end through HTTP.
+- Route paths, middleware order, status codes and JSON bodies are unchanged;
+  the golden-master transcript is identical after the move.
+- Handler tests added: unauthenticated and revoked sessions, role checks,
+  API tokens limited to their scoped action and target, SSRF blocking on
+  target creation, duplicate target names, and agents reporting only their
+  assigned targets.
