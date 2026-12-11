@@ -92,3 +92,15 @@ no overlapping runs, a 30-second limit per run, pause cancels the run in
 progress). Taking a function makes those rules testable with plain fakes
 under the race detector, and stops the scheduler from depending on the
 database or the probe code.
+
+## D9. Database tests are opt-in integration tests
+
+The store packages talk to real PostgreSQL and MongoDB. Their tests run only
+when `MERIDIAN_TEST_DATABASE_URL` / `MERIDIAN_TEST_MONGO_URL` are set and
+skip otherwise, so `go test ./...` still passes in CI, which has no
+databases.
+
+Why: faking a database driver tests the fake, not the SQL. The packages above
+the stores (probe, auth, alert, incident, scheduler, api) are tested with
+in-memory fakes of their own small interfaces, which is where the logic is.
+Each test database (or Mongo database name) is unique and dropped afterwards.

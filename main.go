@@ -25,9 +25,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/meridian-observability/meridian/internal/alert"
@@ -37,6 +34,7 @@ import (
 	"github.com/meridian-observability/meridian/internal/netguard"
 	"github.com/meridian-observability/meridian/internal/probe"
 	"github.com/meridian-observability/meridian/internal/scheduler"
+	mongostore "github.com/meridian-observability/meridian/internal/store/mongo"
 )
 
 //go:embed migrations/*.sql
@@ -224,10 +222,9 @@ func (s pgScheduleSource) ScheduledTargets(ctx context.Context) ([]scheduler.Sch
 
 type App struct {
 	pg               *pgxpool.Pool
-	configs          *mongo.Collection
 	cfg              config.Config
 	client           *http.Client
-	mongoClient      *mongo.Client
+	mongo            *mongostore.Store
 	scheduler        *scheduler.Scheduler
 	engine           *probe.Engine
 	authn            *auth.Service
@@ -258,11 +255,11 @@ func main() {
 	if err = seedAdmin(ctx, pg, cfg); err != nil {
 		panic(err)
 	}
-	mongoClient, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURL))
+	mongo, err := mongostore.Connect(cfg.MongoURL, cfg.MongoDatabase)
 	if err != nil {
 		panic(err)
 	}
-	app := &App{pg: pg, mongoClient: mongoClient, configs: mongoClient.Database(cfg.MongoDatabase).Collection("probe_configs"), cfg: cfg, client: netguard.NewHTTPClient()}
+	app := &App{pg: pg, mongo: mongo, cfg: cfg, client: netguard.NewHTTPClient()}
 	app.engine = probe.NewEngine(app.client, pgBaselines{pg})
 	app.authn = auth.NewService(pgAuthStore{pg}, auth.NewSigner(cfg.JWTSecret), cfg.MFAEncryptionKey, cfg.SessionHours)
 	app.oidc = auth.NewOIDC(auth.OIDCConfig{AuthURL: cfg.OIDCAuthURL, TokenURL: cfg.OIDCTokenURL, UserInfoURL: cfg.OIDCUserInfoURL, ClientID: cfg.OIDCClientID, ClientSecret: cfg.OIDCClientSecret, RedirectURL: cfg.OIDCRedirectURL}, app.client)
@@ -580,7 +577,7 @@ func (a *App) operationsStatus(c *gin.Context) {
 		database = "unhealthy"
 	}
 	mongoStatus := "healthy"
-	if a.mongoClient.Ping(ctx, nil) != nil {
+	if a.mongo.Ping(ctx) != nil {
 		mongoStatus = "unhealthy"
 	}
 	scheduled, running := a.scheduler.Stats()
@@ -874,7 +871,7 @@ func (a *App) agentAssignments(c *gin.Context) {
 	for rows.Next() {
 		var t probe.Target
 		if rows.Scan(&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds) == nil {
-			cfg, err := a.getConfig(c, t.ID)
+			cfg, err := a.mongo.Config(c, t.ID)
 			if err == nil {
 				out = append(out, gin.H{"target": t, "config": cfg})
 			}
@@ -1553,7 +1550,7 @@ func (a *App) getTarget(c *gin.Context) {
 		c.JSON(404, gin.H{"error": "target not found"})
 		return
 	}
-	cfg, _ := a.getConfig(c, id)
+	cfg, _ := a.mongo.Config(c, id)
 	c.JSON(200, gin.H{"target": t, "config": cfg})
 }
 func (a *App) deleteTarget(c *gin.Context) {
@@ -1587,7 +1584,7 @@ func (a *App) deleteTarget(c *gin.Context) {
 		return
 	}
 	a.scheduler.Upsert(id, 0)
-	if _, err = a.configs.DeleteOne(c, bson.M{"target_id": id.String()}); err != nil {
+	if err = a.mongo.DeleteConfig(c, id); err != nil {
 		c.JSON(500, gin.H{"error": "target deleted, but its probe configuration could not be removed: " + err.Error()})
 		return
 	}
@@ -1645,19 +1642,13 @@ func (a *App) putConfig(c *gin.Context) {
 	if cfg.L3.ExpectedStatus == 0 {
 		cfg.L3.ExpectedStatus = 200
 	}
-	_, err := a.configs.ReplaceOne(c, bson.M{"target_id": cfg.TargetID}, cfg, options.Replace().SetUpsert(true))
+	err := a.mongo.SaveConfig(c, cfg)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(200, cfg)
 }
-func (a *App) getConfig(ctx context.Context, id uuid.UUID) (probe.Config, error) {
-	var cfg probe.Config
-	err := a.configs.FindOne(ctx, bson.M{"target_id": id.String()}).Decode(&cfg)
-	return cfg, err
-}
-
 func (a *App) runProbe(c *gin.Context) {
 	id, ok := parseID(c)
 	if !ok {
@@ -1694,7 +1685,7 @@ func (a *App) execute(ctx context.Context, targetID uuid.UUID, trigger string) (
 	if err != nil {
 		return probe.Run{}, errors.New("target not found")
 	}
-	cfg, err := a.getConfig(ctx, targetID)
+	cfg, err := a.mongo.Config(ctx, targetID)
 	if err != nil {
 		return probe.Run{}, errors.New("target configuration not found")
 	}
