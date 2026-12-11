@@ -39,28 +39,17 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/meridian-observability/meridian/internal/config"
 )
 
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-type Config struct {
-	Port, DatabaseURL, MongoURL, MongoDatabase, JWTSecret, WebhookSecret string
-	AdminEmail, AdminPassword                                            string
-	SMTPHost, SMTPPort, SMTPUsername, SMTPPassword, SMTPFrom            string
-	AlertWebhookEncryptionKey                                           string
-	SessionHours                                                        int
-	DashboardURL                                                        string
-	MFAEncryptionKey                                                    string
-	OIDCAuthURL, OIDCTokenURL, OIDCUserInfoURL, OIDCClientID, OIDCClientSecret, OIDCRedirectURL, OIDCDefaultRole string
-	OIDCAutoProvision                                                   bool
-	RetentionDays                                                       int
-}
-
 type App struct {
 	pg        *pgxpool.Pool
 	configs   *mongo.Collection
-	cfg       Config
+	cfg       config.Config
 	client    *http.Client
 	mongoClient *mongo.Client
 	scheduler *Scheduler
@@ -134,16 +123,6 @@ type RunResponse struct {
 	Results       []LayerResult `json:"results"`
 	IncidentID    *uuid.UUID    `json:"incident_id,omitempty"`
 	Verdict       string        `json:"verdict,omitempty"`
-}
-
-func getenv(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
-}
-func config() Config {
-	return Config{Port: getenv("PORT", "8080"), DatabaseURL: getenv("DATABASE_URL", "postgres://meridian:meridian@postgres:5432/meridian?sslmode=disable"), MongoURL: getenv("MONGO_URL", "mongodb://mongo:27017"), MongoDatabase: getenv("MONGO_DATABASE", "meridian"), JWTSecret: getenv("JWT_SECRET", "change-me-in-production"), WebhookSecret: getenv("WEBHOOK_SECRET", "change-me-webhook"), AdminEmail: getenv("ADMIN_EMAIL", "admin@meridian.local"), AdminPassword: getenv("ADMIN_PASSWORD", "meridian-demo"), SMTPHost: getenv("SMTP_HOST", ""), SMTPPort: getenv("SMTP_PORT", "587"), SMTPUsername: getenv("SMTP_USERNAME", ""), SMTPPassword: getenv("SMTP_PASSWORD", ""), SMTPFrom: getenv("SMTP_FROM", ""), AlertWebhookEncryptionKey: os.Getenv("ALERT_WEBHOOK_ENCRYPTION_KEY"), MFAEncryptionKey: getenv("MFA_ENCRYPTION_KEY", getenv("JWT_SECRET", "change-me-in-production")), DashboardURL: strings.TrimRight(getenv("DASHBOARD_URL", "http://meridian.localhost:5173"), "/"), OIDCAuthURL: getenv("OIDC_AUTH_URL", ""), OIDCTokenURL: getenv("OIDC_TOKEN_URL", ""), OIDCUserInfoURL: getenv("OIDC_USERINFO_URL", ""), OIDCClientID: getenv("OIDC_CLIENT_ID", ""), OIDCClientSecret: getenv("OIDC_CLIENT_SECRET", ""), OIDCRedirectURL: getenv("OIDC_REDIRECT_URL", ""), OIDCDefaultRole: getenv("OIDC_DEFAULT_ROLE", "viewer"), OIDCAutoProvision: strings.EqualFold(getenv("OIDC_AUTO_PROVISION", "false"), "true"), RetentionDays: max(1, func() int { value, err := strconv.Atoi(getenv("RETENTION_DAYS", "90")); if err != nil { return 90 }; return value }()), SessionHours: max(1, func() int { value, err := strconv.Atoi(getenv("SESSION_HOURS", "24")); if err != nil { return 24 }; return value }())}
 }
 
 // Alert webhook URLs often contain an unrevocable delivery token. They are
@@ -325,7 +304,7 @@ func (s *Scheduler) Stop() {
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cfg := config()
+	cfg := config.Load()
 	pg, err := pgxpool.New(ctx, cfg.DatabaseURL)
 	if err != nil {
 		panic(err)
@@ -374,7 +353,7 @@ func runMigrations(ctx context.Context, pg *pgxpool.Pool) error {
 	_, err = pg.Exec(ctx, string(b))
 	return err
 }
-func seedAdmin(ctx context.Context, pg *pgxpool.Pool, cfg Config) error {
+func seedAdmin(ctx context.Context, pg *pgxpool.Pool, cfg config.Config) error {
 	hash, err := bcrypt.GenerateFromPassword([]byte(cfg.AdminPassword), bcrypt.DefaultCost)
 	if err != nil {
 		return err
@@ -385,7 +364,7 @@ func seedAdmin(ctx context.Context, pg *pgxpool.Pool, cfg Config) error {
 
 func (a *App) router() *gin.Engine {
 	r := gin.New()
-	r.Use(gin.Logger(), gin.Recovery(), cors())
+	r.Use(gin.Logger(), gin.Recovery(), cors(a.cfg.CORSOrigins))
 	r.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
 	r.GET("/readyz", func(c *gin.Context) {
 		if err := a.pg.Ping(c); err != nil {
@@ -466,11 +445,6 @@ func (a *App) router() *gin.Engine {
 	api.DELETE("/alert-rules/:id", a.requireRoles("admin"), a.audit("alert_rule.deleted", "alert_rule", "Deleted an alert rule"), a.deleteAlertRule)
 	return r
 }
-// defaultCORSOrigins lists the dashboard addresses allowed to call the API when
-// CORS_ORIGIN is unset. meridian.localhost is the primary local address;
-// localhost stays allowed for compatibility.
-const defaultCORSOrigins = "http://meridian.localhost:5173,http://localhost:5173"
-
 // originAllowed reports whether origin exactly matches one entry in the
 // comma-separated allowlist. An empty origin (non-browser request) never matches.
 func originAllowed(origin, allowlist string) bool {
@@ -485,10 +459,10 @@ func originAllowed(origin, allowlist string) bool {
 	return false
 }
 
-func cors() gin.HandlerFunc {
+func cors(allowlist string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Vary", "Origin")
-		if origin := c.GetHeader("Origin"); originAllowed(origin, getenv("CORS_ORIGIN", defaultCORSOrigins)) {
+		if origin := c.GetHeader("Origin"); originAllowed(origin, allowlist) {
 			c.Header("Access-Control-Allow-Origin", origin)
 		}
 		c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type")

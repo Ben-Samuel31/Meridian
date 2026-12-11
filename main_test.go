@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/meridian-observability/meridian/internal/config"
 )
 
 func TestOriginAllowed(t *testing.T) {
@@ -19,7 +21,7 @@ func TestOriginAllowed(t *testing.T) {
 		{"", false},
 	}
 	for _, tc := range cases {
-		if got := originAllowed(tc.origin, defaultCORSOrigins); got != tc.want {
+		if got := originAllowed(tc.origin, config.DefaultCORSOrigins); got != tc.want {
 			t.Errorf("originAllowed(%q) = %v, want %v", tc.origin, got, tc.want)
 		}
 	}
@@ -94,7 +96,7 @@ func TestBlockedOutboundAddresses(t *testing.T) {
 }
 
 func TestAlertWebhookEncryptionAndMasking(t *testing.T) {
-	app := &App{cfg: Config{AlertWebhookEncryptionKey: "test-only-key"}}
+	app := &App{cfg: config.Config{AlertWebhookEncryptionKey: "test-only-key"}}
 	plain := "https://hooks.example.test/services/very-sensitive-token"
 	ciphertext, err := app.encryptAlertWebhook(plain)
 	if err != nil { t.Fatal(err) }
@@ -105,7 +107,7 @@ func TestAlertWebhookEncryptionAndMasking(t *testing.T) {
 }
 
 func TestMFASecretEncryptionAndTOTP(t *testing.T) {
-	app := &App{cfg: Config{MFAEncryptionKey: "test-mfa-key"}}
+	app := &App{cfg: config.Config{MFAEncryptionKey: "test-mfa-key"}}
 	secret := "JBSWY3DPEHPK3PXP"
 	ciphertext, err := app.encryptMFASecret(secret)
 	if err != nil || ciphertext == secret { t.Fatalf("MFA secret was not encrypted: %v", err) }
@@ -116,7 +118,7 @@ func TestMFASecretEncryptionAndTOTP(t *testing.T) {
 }
 
 func TestOIDCConfigurationRequiresCompleteProvider(t *testing.T) {
-	app := &App{cfg: Config{OIDCAuthURL:"https://id.example/authorize", OIDCTokenURL:"https://id.example/token", OIDCUserInfoURL:"https://id.example/userinfo", OIDCClientID:"client", OIDCClientSecret:"secret", OIDCRedirectURL:"https://meridian.example/auth/oidc/callback"}}
+	app := &App{cfg: config.Config{OIDCAuthURL:"https://id.example/authorize", OIDCTokenURL:"https://id.example/token", OIDCUserInfoURL:"https://id.example/userinfo", OIDCClientID:"client", OIDCClientSecret:"secret", OIDCRedirectURL:"https://meridian.example/auth/oidc/callback"}}
 	if !app.oidcEnabled() { t.Fatal("complete OIDC config should be enabled") }
 	app.cfg.OIDCClientSecret = ""
 	if app.oidcEnabled() { t.Fatal("incomplete OIDC config must be disabled") }
