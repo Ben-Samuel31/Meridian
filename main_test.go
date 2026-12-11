@@ -1,7 +1,6 @@
 package main
 
 import (
-	"net"
 	"strings"
 	"testing"
 	"time"
@@ -94,19 +93,6 @@ func TestAssertions(t *testing.T) {
 		v, ok := jsonPath(data, tc.a.Field)
 		if got := assertionOK(v, ok, tc.a); got != tc.want {
 			t.Fatalf("%+v: got %v", tc.a, got)
-		}
-	}
-}
-
-func TestBlockedOutboundAddresses(t *testing.T) {
-	for _, value := range []string{"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "::1", "fe80::1", "224.0.0.1"} {
-		if !isBlockedIP(net.ParseIP(value)) {
-			t.Fatalf("expected %s to be blocked", value)
-		}
-	}
-	for _, value := range []string{"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"} {
-		if isBlockedIP(net.ParseIP(value)) {
-			t.Fatalf("expected %s to be allowed", value)
 		}
 	}
 }

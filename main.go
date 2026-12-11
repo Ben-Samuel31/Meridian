@@ -18,7 +18,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/smtp"
 	"net/url"
 	"os"
@@ -41,6 +40,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/meridian-observability/meridian/internal/config"
+	"github.com/meridian-observability/meridian/internal/netguard"
 )
 
 //go:embed migrations/*.sql
@@ -413,7 +413,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	app := &App{pg: pg, mongoClient: mongoClient, configs: mongoClient.Database(cfg.MongoDatabase).Collection("probe_configs"), cfg: cfg, client: secureHTTPClient()}
+	app := &App{pg: pg, mongoClient: mongoClient, configs: mongoClient.Database(cfg.MongoDatabase).Collection("probe_configs"), cfg: cfg, client: netguard.NewHTTPClient()}
 	if err := app.encryptLegacyAlertWebhooks(ctx); err != nil {
 		panic(err)
 	}
@@ -1825,7 +1825,7 @@ func (a *App) createTarget(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "base_url must be an absolute http(s) URL"})
 		return
 	}
-	if err := validateOutboundURL(parsed); err != nil {
+	if err := netguard.ValidateURL(parsed); err != nil {
 		c.JSON(400, gin.H{"error": "base_url is blocked by outbound security policy: " + err.Error()})
 		return
 	}
@@ -2124,7 +2124,7 @@ func (a *App) l1(ctx context.Context, t Target, cfg ProbeConfig) LayerResult {
 		r.ErrorMessage = "invalid target URL"
 		return r
 	}
-	if err := validateOutboundURL(u); err != nil {
+	if err := netguard.ValidateURL(u); err != nil {
 		r.Status = "fail"
 		r.ErrorMessage = "connectivity blocked by outbound security policy: " + err.Error()
 		return r
@@ -2359,7 +2359,7 @@ func (a *App) request(ctx context.Context, t Target, cfg ProbeConfig) (*http.Res
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := validateOutboundURL(parsedEndpoint); err != nil {
+	if err := netguard.ValidateURL(parsedEndpoint); err != nil {
 		return nil, nil, errors.New("outbound request blocked by security policy: " + err.Error())
 	}
 	method := cfg.L3.Method
@@ -2583,51 +2583,6 @@ func (a *App) listIncidents(c *gin.Context) {
 		out = append(out, gin.H{"id": id, "target_id": tid, "target_name": name, "run_id": rid, "failed_layer": layer, "attributed_to": class, "nearest_deploy_id": dep, "deploy_delta_mins": delta, "created_at": created, "status": status, "first_seen_at": firstSeen, "last_seen_at": lastSeen, "resolved_at": resolvedAt, "failure_count": failureCount, "owner": owner, "acknowledged_at": acknowledgedAt, "acknowledgement_note": acknowledgementNote, "resolution_note": resolutionNote})
 	}
 	c.JSON(200, out)
-}
-func secureHTTPClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = secureDialContext
-	return &http.Client{Timeout: 30 * time.Second, Transport: transport, CheckRedirect: func(req *http.Request, _ []*http.Request) error { return validateOutboundURL(req.URL) }}
-}
-func secureDialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, err
-	}
-	ips, err := net.LookupIP(host)
-	if err != nil {
-		return nil, err
-	}
-	dialer := net.Dialer{}
-	for _, ip := range ips {
-		if !isBlockedIP(ip) {
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		}
-	}
-	return nil, errors.New("destination resolves only to blocked addresses")
-}
-func validateOutboundURL(u *url.URL) error {
-	if u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return errors.New("only absolute http(s) URLs are allowed")
-	}
-	ips, err := net.LookupIP(u.Hostname())
-	if err != nil {
-		return fmt.Errorf("DNS lookup failed: %w", err)
-	}
-	for _, ip := range ips {
-		if isBlockedIP(ip) {
-			return fmt.Errorf("%s resolves to a blocked address", u.Hostname())
-		}
-	}
-	return nil
-}
-func isBlockedIP(ip net.IP) bool {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	addr = addr.Unmap()
-	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() || addr.Is6() && addr.IsInterfaceLocalMulticast()
 }
 func (a *App) dispatchAlerts(ctx context.Context, incidentID uuid.UUID) {
 	var targetID uuid.UUID
@@ -3198,7 +3153,7 @@ func (a *App) createAlertRule(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "name, target_id, HTTPS webhook_url, and a positive failure threshold are required"})
 		return
 	}
-	if err := validateOutboundURL(webhook); err != nil {
+	if err := netguard.ValidateURL(webhook); err != nil {
 		c.JSON(400, gin.H{"error": "webhook_url is blocked by outbound security policy: " + err.Error()})
 		return
 	}
