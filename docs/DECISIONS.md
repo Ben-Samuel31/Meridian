@@ -80,3 +80,15 @@ then updates it. The result is identical. The only difference is on a failure
 part-way through: before, some rows might already be updated when the server
 panicked. Now none are. Either way the server refuses to start without
 `ALERT_WEBHOOK_ENCRYPTION_KEY`, as before.
+
+## D8. The scheduler takes a run function, not the whole application
+
+`scheduler.New(ctx, run)` receives a `func(ctx, targetID)` and `Start`
+receives a `Source` of schedules. Before, the scheduler held a pointer to the
+whole `App` and called `app.execute` and `app.pg` directly.
+
+Why: the scheduler's job is timing and concurrency (one ticker per target,
+no overlapping runs, a 30-second limit per run, pause cancels the run in
+progress). Taking a function makes those rules testable with plain fakes
+under the race detector, and stops the scheduler from depending on the
+database or the probe code.

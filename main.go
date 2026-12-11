@@ -36,6 +36,7 @@ import (
 	"github.com/meridian-observability/meridian/internal/incident"
 	"github.com/meridian-observability/meridian/internal/netguard"
 	"github.com/meridian-observability/meridian/internal/probe"
+	"github.com/meridian-observability/meridian/internal/scheduler"
 )
 
 //go:embed migrations/*.sql
@@ -200,13 +201,34 @@ func (s pgIncidentStore) ResolveOpenIncidents(ctx context.Context, targetID uuid
 	_, _ = s.pg.Exec(ctx, `UPDATE incidents SET status='resolved',resolved_at=$1,last_seen_at=$1 WHERE target_id=$2 AND status IN ('open','acknowledged')`, at, targetID)
 }
 
+// pgScheduleSource lists the scheduled targets that the server probes itself.
+type pgScheduleSource struct{ pg *pgxpool.Pool }
+
+func (s pgScheduleSource) ScheduledTargets(ctx context.Context) ([]scheduler.Schedule, error) {
+	rows, err := s.pg.Query(ctx, `SELECT id,schedule_interval_seconds FROM targets WHERE schedule_interval_seconds > 0 AND agent_id IS NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []scheduler.Schedule
+	for rows.Next() {
+		var id uuid.UUID
+		var seconds int
+		if err := rows.Scan(&id, &seconds); err != nil {
+			return nil, err
+		}
+		out = append(out, scheduler.Schedule{TargetID: id, Interval: time.Duration(seconds) * time.Second})
+	}
+	return out, rows.Err()
+}
+
 type App struct {
 	pg               *pgxpool.Pool
 	configs          *mongo.Collection
 	cfg              config.Config
 	client           *http.Client
 	mongoClient      *mongo.Client
-	scheduler        *Scheduler
+	scheduler        *scheduler.Scheduler
 	engine           *probe.Engine
 	authn            *auth.Service
 	oidc             *auth.OIDC
@@ -217,107 +239,6 @@ type App struct {
 	retentionMu      sync.RWMutex
 	lastRetentionAt  time.Time
 	lastRetentionErr string
-}
-
-type scheduledJob struct {
-	cancel       context.CancelFunc
-	activeCancel context.CancelFunc
-	mu           sync.Mutex
-	running      bool
-}
-type Scheduler struct {
-	app    *App
-	ctx    context.Context
-	cancel context.CancelFunc
-	mu     sync.Mutex
-	jobs   map[uuid.UUID]*scheduledJob
-}
-
-func NewScheduler(app *App, parent context.Context) *Scheduler {
-	ctx, cancel := context.WithCancel(parent)
-	return &Scheduler{app: app, ctx: ctx, cancel: cancel, jobs: map[uuid.UUID]*scheduledJob{}}
-}
-func (s *Scheduler) Start() error {
-	rows, err := s.app.pg.Query(s.ctx, `SELECT id,schedule_interval_seconds FROM targets WHERE schedule_interval_seconds > 0 AND agent_id IS NULL`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id uuid.UUID
-		var seconds int
-		if err := rows.Scan(&id, &seconds); err != nil {
-			return err
-		}
-		s.Upsert(id, time.Duration(seconds)*time.Second)
-	}
-	return rows.Err()
-}
-func (s *Scheduler) Upsert(targetID uuid.UUID, interval time.Duration) {
-	s.mu.Lock()
-	if existing := s.jobs[targetID]; existing != nil {
-		existing.cancel()
-		delete(s.jobs, targetID)
-	}
-	if interval <= 0 {
-		s.mu.Unlock()
-		return
-	}
-	ctx, cancel := context.WithCancel(s.ctx)
-	job := &scheduledJob{cancel: cancel}
-	s.jobs[targetID] = job
-	s.mu.Unlock()
-	go s.run(ctx, targetID, interval, job)
-}
-func (s *Scheduler) run(ctx context.Context, targetID uuid.UUID, interval time.Duration, job *scheduledJob) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			s.runOnce(ctx, targetID, job)
-		}
-	}
-}
-func (s *Scheduler) runOnce(parent context.Context, targetID uuid.UUID, job *scheduledJob) {
-	job.mu.Lock()
-	if job.running {
-		job.mu.Unlock()
-		return
-	}
-	job.running = true
-	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
-	job.activeCancel = cancel
-	job.mu.Unlock()
-	defer func() { cancel(); job.mu.Lock(); job.running = false; job.activeCancel = nil; job.mu.Unlock() }()
-	_, _ = s.app.execute(ctx, targetID, "scheduler")
-}
-func (s *Scheduler) Pause(targetID uuid.UUID) {
-	s.mu.Lock()
-	job := s.jobs[targetID]
-	if job != nil {
-		job.cancel()
-		delete(s.jobs, targetID)
-	}
-	s.mu.Unlock()
-	if job != nil {
-		job.mu.Lock()
-		if job.activeCancel != nil {
-			job.activeCancel()
-		}
-		job.mu.Unlock()
-	}
-}
-func (s *Scheduler) Stop() {
-	s.cancel()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, job := range s.jobs {
-		job.cancel()
-	}
-	s.jobs = map[uuid.UUID]*scheduledJob{}
 }
 
 func main() {
@@ -352,8 +273,8 @@ func main() {
 	if err := app.alerts.EncryptPlaintextWebhooks(ctx); err != nil {
 		panic(err)
 	}
-	app.scheduler = NewScheduler(app, ctx)
-	if err := app.scheduler.Start(); err != nil {
+	app.scheduler = scheduler.New(ctx, func(ctx context.Context, targetID uuid.UUID) { _, _ = app.execute(ctx, targetID, "scheduler") })
+	if err := app.scheduler.Start(pgScheduleSource{pg}); err != nil {
 		panic(err)
 	}
 	go app.runRetention(ctx)
@@ -530,20 +451,6 @@ func (a *App) auth() gin.HandlerFunc {
 		c.Next()
 	}
 }
-func (s *Scheduler) Stats() (int, int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	running := 0
-	for _, job := range s.jobs {
-		job.mu.Lock()
-		if job.running {
-			running++
-		}
-		job.mu.Unlock()
-	}
-	return len(s.jobs), running
-}
-
 func (a *App) agentAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, err := a.authn.AuthenticateAgent(c, c.GetHeader("X-Meridian-Agent-Key"))
