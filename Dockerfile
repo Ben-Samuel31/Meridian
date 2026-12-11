@@ -3,7 +3,7 @@ WORKDIR /app
 COPY go.mod go.sum* ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /meridian .
+RUN CGO_ENABLED=0 go build -o /meridian ./cmd/meridian
 
 FROM alpine:3.21
 RUN adduser -D -u 10001 meridian

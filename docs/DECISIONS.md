@@ -1,0 +1,201 @@
+# Design decisions
+
+Decisions made while splitting `main.go` into packages (sprint Task 1). Each
+entry gives the choice and the reason. The goal of the task is "no behaviour
+change", so anything that could look like one is recorded here.
+
+## D1. CORS allowlist is read once at startup
+
+`cors()` used to call `getenv("CORS_ORIGIN", ...)` on every request. It is now
+read once into `config.Config.CORSOrigins` and passed to the middleware.
+
+Why: configuration lives in one place (`internal/config`) and the middleware
+becomes a pure function of its inputs, which is easier to test. A process's
+environment does not change after start-up, so requests see exactly the same
+allowlist as before.
+
+## D2. SSRF protection gets its own package, `internal/netguard`
+
+The suggested layout has no home for the outbound-request guard
+(`secureHTTPClient`, `validateOutboundURL`, `isBlockedIP`). It is used by
+probes, workflows, alert webhooks and OIDC, so putting it in any one of those
+packages would make the others import it for the wrong reason. A small
+dedicated package keeps one obvious place to review the SSRF rules. The code
+was moved unchanged.
+
+## D3. The probe engine's SSRF check can only be swapped inside its own tests
+
+`probe.Engine` keeps the URL validator and the environment lookup in
+unexported fields. `NewEngine` always installs `netguard.ValidateURL` and
+`os.Getenv`. The package's own tests replace them so they can probe an
+`httptest` server on 127.0.0.1, which the real validator correctly blocks.
+
+Why: the engine's L1-L4 paths need real HTTP tests, but an exported option to
+turn off SSRF checks would be a security footgun. Code outside `internal/probe`
+cannot reach the fields. A test (`TestProductionEngineBlocksPrivateAddresses`)
+checks that the engine built by `NewEngine` still blocks loopback.
+
+## D4. Response baselines go through a `probe.BaselineStore` interface
+
+The engine needs to read and write the first-seen response shape. It now
+depends on a two-method interface instead of the PostgreSQL pool. The
+PostgreSQL implementation returns `found=false` for "no row", which keeps the
+old rule: the first successful run stores the baseline, and a store error never
+changes a probe result.
+
+## D5. `internal/auth` owns authentication logic; HTTP wiring stays in the API layer
+
+`auth.Service.Authenticate` resolves a bearer value to an `Actor`, and
+`AuthenticateAgent` resolves an agent key. The Gin middleware maps the
+returned errors to the same 401 messages as before and keeps two HTTP-shaped
+rules for itself: integration tokens may only `POST .../probe` or
+`.../gate`, and the actor is written into the Gin context under the same
+keys. Token generation, hashing, TOTP, MFA-secret encryption, JWT signing and
+the OIDC exchange are plain functions or small types with no HTTP framework
+dependency.
+
+Why: the security-sensitive rules (hashed lookups, session rows checked on
+every request, role read fresh from the database, single-use recovery codes,
+MFA challenges not usable as sessions) can now be unit-tested with an
+in-memory store. The OIDC callback still redirects with the same `sso_error`
+values; `Identity` returns the failing stage name, which is the value the
+dashboard already expects.
+
+Note: one ordering detail was kept on purpose. `oidcLogin` sets the state
+cookie before it parses `OIDC_AUTH_URL`, exactly as before.
+
+## D6. SMTP mail lives in `internal/alert` as `alert.Mailer`
+
+Password-reset email and alert email used two copies of the same SMTP code
+that built byte-for-byte the same message format. Both now use
+`alert.Mailer`. It sits in the alert package because alerts are its main
+user. The password-reset handler only needs `Configured()` and `Send()`. A
+separate `notify` package would have been one more package for about 30 lines.
+
+## D7. Legacy webhook encryption reads all rows, then updates
+
+At startup, plain-text webhooks are re-encrypted. The old code updated each
+row while still iterating the query; the dispatcher now loads the list and
+then updates it. The result is identical. The only difference is on a failure
+part-way through: before, some rows might already be updated when the server
+panicked. Now none are. Either way the server refuses to start without
+`ALERT_WEBHOOK_ENCRYPTION_KEY`, as before.
+
+## D8. The scheduler takes a run function, not the whole application
+
+`scheduler.New(ctx, run)` receives a `func(ctx, targetID)` and `Start`
+receives a `Source` of schedules. Before, the scheduler held a pointer to the
+whole `App` and called `app.execute` and `app.pg` directly.
+
+Why: the scheduler's job is timing and concurrency (one ticker per target,
+no overlapping runs, a 30-second limit per run, pause cancels the run in
+progress). Taking a function makes those rules testable with plain fakes
+under the race detector, and stops the scheduler from depending on the
+database or the probe code.
+
+## D9. Database tests are opt-in integration tests
+
+The store packages talk to real PostgreSQL and MongoDB. Their tests run only
+when `MERIDIAN_TEST_DATABASE_URL` / `MERIDIAN_TEST_MONGO_URL` are set and
+skip otherwise, so `go test ./...` still passes in CI, which has no
+databases.
+
+Why: faking a database driver tests the fake, not the SQL. The packages above
+the stores (probe, auth, alert, incident, scheduler, api) are tested with
+in-memory fakes of their own small interfaces, which is where the logic is.
+The Mongo test uses a unique database name and drops it afterwards; the
+PostgreSQL tests use uniquely named rows and delete what they create.
+
+## D10. One PostgreSQL store; record types in `internal/store`
+
+All SQL now lives in `internal/store/postgres` (one `Store` over the pgx
+pool), split by area: auth, probes, incidents/alerts, agents/workflows,
+analytics. The migration moved to `internal/store/postgres/migrations` and is
+embedded there; startup calls `Migrate` and `SeedAdmin` as before.
+Plain record types the API lists (users, sessions, tokens, incidents...) live
+in `internal/store`, which imports nothing but `uuid`, so the API and tests
+can use them without pulling in a database driver.
+
+The store implements the small interfaces the other packages declare
+(`probe.BaselineStore`, `auth.Store`, `alert.Store`, `incident.Store`,
+`scheduler.Source`), so the temporary adapters in `main.go` are gone.
+
+Choices made to keep behaviour identical:
+- Every query is byte-for-byte the old one, with the same error handling: a
+  list that skipped rows that failed to scan still skips them, and the
+  "best effort" reads used by the overview still yield empty results on error.
+- Two cases that the handlers told apart by inspecting SQL state are now
+  sentinel errors: `store.ErrDuplicateTargetName` (409
+  `duplicate_target_name`) and `store.ErrResetTokenInvalid` (400 "reset link
+  is invalid or expired").
+- Enabling MFA used to generate recovery codes inside the database
+  transaction. The codes are now generated first and the store writes them in
+  one transaction. Same responses; the transaction is just shorter.
+- Verified with the golden-master transcript (146 requests): identical.
+
+## D11. `probe.Service` owns run orchestration
+
+Running a probe used to be `App.execute`, and recording a private agent's run
+was inline in the `agentRun` handler; both wrote the run, wrote its layer
+results, then opened or resolved an incident. That sequence is now
+`probe.Service.Execute` and `probe.Service.RecordAgentRun`, which depend on
+four small interfaces (`Runner`, `RunStore`, `ConfigStore`, `Incidents`).
+
+Why: the API handlers, the CI gate and the scheduler all start runs, and the
+rule "the first failed layer opens the incident, a passing run resolves open
+incidents" should exist once and be unit-tested. The engine stays a pure
+"probe these four layers" component.
+
+Behaviour kept: the error texts "target not found" and "target configuration
+not found" (returned as 400 by `/probe` and `/gate`), and "could not record
+agent run" / "could not record agent result" (500 on the agent endpoint).
+The agent-assignment check stays in the handler because it is authorisation,
+not orchestration.
+
+## D12. `internal/api` owns HTTP; `cmd/meridian` only wires
+
+Routing, middleware and handlers moved to `internal/api`, split by area
+(auth, admin, agents, targets, incidents/alerts, workflows, analytics). The
+API depends on interfaces declared in `internal/api/store.go`: one `Store`
+for PostgreSQL plus `ConfigStore` (MongoDB), `Scheduler`, `Prober`,
+`AlertTester` and `Mailer`. `cmd/meridian/main.go` loads config, opens the
+stores, builds the services and starts the server. The old root `main.go`
+is gone and the Dockerfile builds `./cmd/meridian`.
+
+Choices:
+- One wide `Store` interface (about 60 methods) instead of one per handler
+  group. It mirrors one database and one implementation; splitting it would
+  add names without adding a second implementation. Tests embed the
+  interface in a fake and implement only the methods a test needs (any other
+  call panics), so the width costs nothing in tests.
+- `auth.Service` and `auth.OIDC` stay concrete. They are already testable
+  (auth.Service takes a fake `auth.Store`), and the handler tests use the
+  real service so the token, session-revocation and scope rules are tested
+  end to end through HTTP.
+- Route paths, middleware order, status codes and JSON bodies are unchanged;
+  the golden-master transcript is identical after the move.
+- Handler tests added: unauthenticated and revoked sessions, role checks,
+  API tokens limited to their scoped action and target, SSRF blocking on
+  target creation, duplicate target names, and agents reporting only their
+  assigned targets.
+
+## D13. The private agent reuses the server's assertion logic
+
+The agent had its own copies of the assertion type and the L4 rule checks.
+The type had a duplicate-tag bug that silently disabled every assertion (see
+the follow-up in SPRINT_REPORT.md). Instead of only fixing the tag, the agent
+now imports `internal/probe` and uses `probe.Assertion`, `probe.JSONPath` and
+`probe.AssertionOK`.
+
+Why: fixing only the tag would have turned the silent passes into
+mismatches. Dotted paths would fail on the agent but pass on the server, and
+`equals`, `greater_than` and `less_than` would still pass on the agent. With
+one implementation, a target gets the same verdict wherever it is probed.
+
+Trade-off: the agent image now needs the `internal/` sources at build time,
+and the binary is slightly larger. The rest of the agent's config types are
+still separate copies. A test now decodes the server's `probe.Config` JSON
+into them, so any future mismatch in field names fails CI.
+
+This is a deliberate behaviour change. Agent-run targets with failing data
+now report L4 failures, as they always should have.
