@@ -50,3 +50,10 @@ func (s *Store) DeleteConfig(ctx context.Context, targetID uuid.UUID) error {
 	_, err := s.configs.DeleteOne(ctx, bson.M{"target_id": targetID.String()})
 	return err
 }
+
+// Close disconnects the client.
+func (s *Store) Close(ctx context.Context) error { return s.client.Disconnect(ctx) }
+
+// Drop deletes the whole database. It exists for tests, which each use a
+// throwaway database.
+func (s *Store) Drop(ctx context.Context) error { return s.configs.Database().Drop(ctx) }

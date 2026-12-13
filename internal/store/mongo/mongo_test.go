@@ -2,26 +2,27 @@ package mongo
 
 import (
 	"context"
-	"os"
 	"testing"
 
 	"github.com/google/uuid"
 
 	"github.com/meridian-observability/meridian/internal/probe"
+	"github.com/meridian-observability/meridian/internal/testdb"
 )
 
-// These tests need a MongoDB server; set MERIDIAN_TEST_MONGO_URL to run them.
+// testStore connects to a throwaway database, or skips the test when
+// MERIDIAN_TEST_MONGO_URL is unset (see internal/testdb).
 func testStore(t *testing.T) *Store {
 	t.Helper()
-	uri := os.Getenv("MERIDIAN_TEST_MONGO_URL")
-	if uri == "" {
-		t.Skip("MERIDIAN_TEST_MONGO_URL is not set")
-	}
-	s, err := Connect(uri, "meridian_test_"+uuid.NewString()[:8])
+	uri, database := testdb.Mongo(t)
+	s, err := Connect(uri, database)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = s.configs.Database().Drop(context.Background()) })
+	t.Cleanup(func() {
+		_ = s.Drop(context.Background())
+		_ = s.Close(context.Background())
+	})
 	return s
 }
 
