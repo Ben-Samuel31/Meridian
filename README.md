@@ -512,21 +512,30 @@ Scoped automation tokens begin with `meridian_`. Their full value is shown once 
 
 ## CI, tests, and Build Week demo
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) verifies Go tests, the dashboard production build, and Compose image builds on pull requests and main-branch pushes.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pull requests and main-branch pushes. It runs `go vet`, the Go unit tests with the race detector, the unit and integration tests against real PostgreSQL and MongoDB with a coverage report (the job fails below 70% of `internal/`), the dashboard production build, and the Compose image builds. The coverage table appears in the run summary, and the profile is uploaded as the `go-coverage` artifact.
 
 For a concise hackathon demo and architecture overview, see [Build Week submission guide](docs/BUILD_WEEK.md).
 
-Run tests locally:
+Run the unit tests locally (integration tests skip without databases):
 
 ```bash
+go test ./...
+# or, without a local Go toolchain:
 docker run --rm -v "$PWD:/app" -w /app golang:1.24-alpine go test ./...
 ```
 
-On PowerShell, use:
+Run the integration tests and the coverage report against throwaway databases from the `test` Compose profile (not started by a plain `docker compose up`):
 
-```powershell
-docker run --rm -v "${PWD}:/app" -w /app golang:1.24-alpine go test ./...
+```bash
+docker compose --profile test up -d --wait postgres-test mongo-test
+export MERIDIAN_TEST_DATABASE_URL='postgres://meridian:meridian@localhost:55432/meridian?sslmode=disable'
+export MERIDIAN_TEST_MONGO_URL='mongodb://localhost:57017'
+go test -count=1 -coverpkg=./internal/... -coverprofile=coverage.out ./...
+scripts/coverage-report.sh coverage.out 70
+docker compose --profile test down
 ```
+
+Each test creates and drops its own database, so the run never touches the stack's data.
 
 ---
 
