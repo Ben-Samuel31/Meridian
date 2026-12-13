@@ -28,6 +28,7 @@ type fakeStore struct {
 	audits   []string
 	assigned map[uuid.UUID]uuid.UUID // target -> agent
 	touched  int
+	deploys  []string // target/version/source/delivery of recorded deployments
 }
 
 func newFakeStore() *fakeStore {
