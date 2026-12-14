@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -203,5 +204,29 @@ func TestProductionEngineBlocksPrivateAddresses(t *testing.T) {
 	results, failed := NewEngine(http.DefaultClient, &fakeBaselines{}).Run(context.Background(), Target{BaseURL: srv.URL}, Config{})
 	if !failed || !strings.Contains(results[0].ErrorMessage, "blocked by outbound security policy") {
 		t.Fatalf("loopback target must be blocked at L1: %+v", results[0])
+	}
+}
+
+func TestRunConnectivityFailureSkipsLaterLayers(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close() // nothing listens here now
+	var cfg Config
+	cfg.L1.TimeoutMS = 500
+	e := testEngine(&fakeBaselines{}, nil)
+	results, failed := e.Run(context.Background(), Target{ID: uuid.New(), BaseURL: "http://" + addr, Type: "rest"}, cfg)
+	if !failed || len(results) != 4 {
+		t.Fatalf("expected a failed run with four results: %+v", results)
+	}
+	if results[0].Status != StatusFail || !strings.Contains(results[0].ErrorMessage, "connectivity failed") {
+		t.Fatalf("layer 1: %+v", results[0])
+	}
+	for _, r := range results[1:] {
+		if r.Status != StatusSkip {
+			t.Fatalf("layers after a failure are skipped: %+v", results)
+		}
 	}
 }

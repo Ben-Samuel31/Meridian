@@ -1,4 +1,118 @@
-# Sprint report: Task 1, split `main.go` into packages
+# Sprint report
+
+Newest task first. Task 1 (the package split) follows Task 2.
+
+# Task 2: test coverage, integration tests and CI coverage reporting
+
+Branch: `claude/great-wright-csi3q9`, from `main` after PR #1 merged (fae826a).
+
+## Result
+
+- **Coverage of `internal/`: 81.9%** (unit + integration, measured across
+  packages with `-coverpkg`). The target was 70%. Before this task, unit
+  tests alone covered 34.8%. The PostgreSQL store had no coverage in CI, and
+  `internal/api` had 18%.
+- CI now starts real PostgreSQL 16 and MongoDB 8, and runs unit and
+  integration tests with coverage. It writes a per-package table to the run
+  summary, uploads `coverage.out` as an artifact, and fails below 70%.
+- `go test ./...` with no databases still passes; integration tests skip.
+  Unit tests also run under `-race` in CI.
+
+| Package | Statements | Coverage |
+|---|---:|---:|
+| internal/alert | 118 | 85.6% |
+| internal/api | 1113 | 74.8% |
+| internal/auth | 184 | 85.3% |
+| internal/config | 8 | 100.0% |
+| internal/incident | 24 | 100.0% |
+| internal/netguard | 29 | 96.6% |
+| internal/probe | 314 | 83.1% |
+| internal/scheduler | 66 | 97.0% |
+| internal/store/mongo | 14 | 92.9% |
+| internal/store/postgres | 483 | 90.9% |
+| internal/testdb | 34 | 76.5% |
+| **total** | **2387** | **81.9%** |
+
+## What was done
+
+- **Compose `test` profile** (`docker-compose.yml`). `postgres-test`
+  (port 55432) and `mongo-test` (port 57017) use tmpfs storage and
+  healthchecks. A plain `docker compose up` does not start them.
+- **`internal/testdb`.** `Postgres(t)` creates a fresh database per test and
+  drops it with `WITH (FORCE)` afterwards. `Mongo(t)` returns a fresh
+  database name. Both skip when `MERIDIAN_TEST_DATABASE_URL` /
+  `MERIDIAN_TEST_MONGO_URL` are unset. The Mongo store gained `Close` and
+  `Drop`.
+- **PostgreSQL store integration suite** (`internal/store/postgres`, 13
+  tests). It covers every store method, with exact counts and the schema's
+  constraints, including:
+  - session revocation, and that a password reset revokes sessions;
+  - single-use recovery codes and reset tokens;
+  - expired and revoked API tokens and agent keys;
+  - deployment de-duplication by delivery ID and the 30-minute
+    correlation window;
+  - incident state transitions;
+  - plaintext-webhook migration;
+  - analytics windows and buckets;
+  - SLO upsert;
+  - retention cleanup.
+- **API integration test** (`internal/api/integration_test.go`). It wires
+  every production service as `cmd/meridian` does and walks the whole API
+  over HTTP: login, MFA (TOTP, recovery codes, challenge misuse), users and
+  session revocation, targets and SSRF rejections, signed deployment
+  webhooks, alert rules (webhook URLs never returned), probes and the
+  release gate, scoped API tokens, agents, the incident workflow, alert
+  webhook delivery and history, transaction workflows with templated steps,
+  analytics, SLO, error-budget numbers, and administration. Two test-only
+  substitutions are explained in DECISIONS D14: a scripted probe runner,
+  and an HTTP dialer routed to local servers with public-IP-literal URLs.
+- **Unit tests added:**
+  - HMAC webhook verification, 10 cases: missing, garbage, wrong-secret,
+    other-body and uppercase signatures; bad JSON; bad target; missing
+    delivery ID; accepted with or without the `sha256=` prefix. Only
+    verified deliveries are recorded.
+  - The netguard client refuses a loopback server by IP and by name, and
+    the server never sees the request. It re-checks redirects
+    (metadata, `file://`). Dial-time errors, IPv6 loopback.
+  - Probe engine: when L1 connectivity fails, L2–L4 are skipped.
+- Already covered by Task 1 unit tests, and unchanged: each probe layer
+  passing and failing, scheduler overlap and pause, SLO state maths,
+  deployment attribution, and token scopes.
+- **CI** (`.github/workflows/ci.yml`) and `scripts/coverage-report.sh`. The
+  script de-duplicates blocks that several test binaries report, prints the
+  Markdown table, and exits non-zero below the threshold. The README's test
+  section documents the local commands.
+- 74 test functions in total (was 54).
+
+## Checks run
+
+- `go vet ./...`, and `go test -race ./...` without databases: pass.
+- Integration suites with databases, also under `-race`: pass.
+- CI's exact database steps replayed from scratch (`--profile test up -d
+  --wait`, tests, `down`): pass.
+- Frontend `npm run build`: pass.
+- `docker compose up --build`: all four services healthy, `/readyz` ready,
+  dashboard 200, admin login works. This sandbox needs an uncommitted
+  override file for its HTTPS proxy CA; the committed Dockerfiles are
+  unchanged.
+- The CI workflow itself has not run yet. It runs when this branch gets a
+  pull request, or when started with workflow_dispatch.
+
+## Not done / follow-ups
+
+- The probe engine is not exercised end-to-end in the API integration test
+  (see D14). Its layers are unit-tested against local servers.
+- Not covered: the OIDC callback and login redirect, the password-reset
+  request when SMTP is configured, and the daily `RunRetention` loop
+  (`cleanupRetention` itself is covered).
+- Behaviour I noticed and kept, both pinned by tests:
+  - The webhook accepts a bare hex signature without `sha256=`.
+  - A layer result stored without diagnostics reads back as an empty
+    diagnostics object, not null. API clients already see this.
+
+---
+
+# Task 1: split `main.go` into packages
 
 Branch: `claude/great-wright-csi3q9`, starting from `meridian-v2` (f7b163d).
 

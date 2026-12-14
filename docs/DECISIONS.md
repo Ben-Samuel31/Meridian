@@ -199,3 +199,46 @@ into them, so any future mismatch in field names fails CI.
 
 This is a deliberate behaviour change. Agent-run targets with failing data
 now report L4 failures, as they always should have.
+
+## D14. Integration tests use a Compose test profile, and coverage counts across packages
+
+The plan allowed testcontainers or a Compose test profile. I chose the
+Compose profile: `docker compose --profile test up -d --wait postgres-test
+mongo-test` starts PostgreSQL 16 and MongoDB 8, the same images the stack
+runs, on ports 55432 and 57017 with tmpfs storage. A plain `docker compose up`
+does not start them. `internal/testdb` gives every test its own fresh
+database and drops it afterwards. When `MERIDIAN_TEST_DATABASE_URL` and
+`MERIDIAN_TEST_MONGO_URL` are unset, those tests skip, so `go test ./...`
+still works with no Docker at all.
+
+Why: no new dependency (testcontainers-go pulls in the Docker client and a
+large module graph). It uses the same images and healthchecks developers
+already have. CI and local runs use the same command. The cost is that tests
+need the services started first, rather than starting them themselves.
+
+The API integration test (`internal/api/integration_test.go`) wires every
+production service as `cmd/meridian` does, over real databases, with two
+test-only substitutions:
+
+- The probe `Runner` is scripted. The engine's layer 1 opens TCP
+  connections itself, so a real engine would reach the internet from CI.
+  The engine keeps its own unit tests against local servers.
+- Workflow and alert-webhook requests use an HTTP client whose dialer
+  routes to local test servers. Targets and webhooks use a public IP
+  literal, so `netguard.ValidateURL` still runs and passes, and the test
+  also asserts that loopback, private and metadata addresses are rejected.
+  No production code path was loosened. netguard's own tests show the real
+  client refusing a loopback server, re-checking redirects, and resolving
+  at dial time.
+
+Coverage is measured with `-coverpkg=./internal/...`, so the API
+integration test also counts towards the services it drives (alert,
+incident, probe service). The CI summary shows a per-package table, and
+the job fails below 70% of `internal/` statements. At the time of writing:
+81.9% combined. Without databases, unit tests alone reach 36.3% in-package (34.8% before this task).
+This gap is mostly `internal/api` handlers and the PostgreSQL store, which
+only the integration tests reach.
+
+Observed and kept as is, since it is existing behaviour: the deployment
+webhook accepts a signature with or without the `sha256=` prefix. The HMAC
+must still match exactly, compared in constant time.

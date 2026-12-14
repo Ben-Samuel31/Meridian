@@ -45,6 +45,33 @@ services:
     build: ./frontend
     depends_on: [api]
     ports: ["5173:80"]
+  # Throwaway databases for integration tests (`docker compose --profile test
+  # up -d postgres-test mongo-test`). They keep data in memory only and are not
+  # started by a plain `docker compose up`.
+  postgres-test:
+    image: postgres:16-alpine
+    profiles: [test]
+    environment:
+      POSTGRES_DB: meridian
+      POSTGRES_USER: meridian
+      POSTGRES_PASSWORD: meridian
+    ports: ["55432:5432"]
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U meridian -d meridian"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+  mongo-test:
+    image: mongo:8
+    profiles: [test]
+    ports: ["57017:27017"]
+    tmpfs: [/data/db]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
 volumes:
   postgres-data:
   mongo-data:

@@ -26,8 +26,34 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
-      - name: API unit tests
-        run: go test ./...
+      - name: Unit tests (no databases; integration tests skip)
+        run: go test -race ./...
+
+      - name: Start test databases
+        run: docker compose --profile test up -d --wait postgres-test mongo-test
+
+      - name: Unit and integration tests with coverage
+        env:
+          MERIDIAN_TEST_DATABASE_URL: postgres://meridian:meridian@localhost:55432/meridian?sslmode=disable
+          MERIDIAN_TEST_MONGO_URL: mongodb://localhost:57017
+        run: go test -count=1 -coverpkg=./internal/... -coverprofile=coverage.out ./...
+
+      - name: Coverage report (fails below 70% of internal/)
+        run: |
+          set -o pipefail
+          { echo "## Go coverage (unit + integration, internal/)"; echo; scripts/coverage-report.sh coverage.out 70; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage
+          path: coverage.out
+          if-no-files-found: ignore
+
+      - name: Stop test databases
+        if: always()
+        run: docker compose --profile test down
 
       - name: Dashboard production build
         working-directory: frontend

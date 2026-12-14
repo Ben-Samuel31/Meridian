@@ -3,27 +3,27 @@ package postgres
 import (
 	"context"
 	"errors"
-	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
 
+	"github.com/meridian-observability/meridian/internal/alert"
+	"github.com/meridian-observability/meridian/internal/incident"
+	"github.com/meridian-observability/meridian/internal/probe"
 	"github.com/meridian-observability/meridian/internal/store"
+	"github.com/meridian-observability/meridian/internal/testdb"
 )
 
-// These tests run against a real PostgreSQL only when
-// MERIDIAN_TEST_DATABASE_URL is set, e.g.
-// postgres://meridian:meridian@localhost:5432/meridian?sslmode=disable.
-// They create uniquely named rows and clean up after themselves.
+// These integration tests run against a real PostgreSQL when
+// MERIDIAN_TEST_DATABASE_URL is set (see internal/testdb); each test gets its
+// own empty, migrated database.
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
-	url := os.Getenv("MERIDIAN_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("MERIDIAN_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	s, err := Open(ctx, url)
+	s, err := Open(ctx, testdb.Postgres(t))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -34,52 +34,656 @@ func openTestStore(t *testing.T) *Store {
 	return s
 }
 
-func TestTargetLifecycle(t *testing.T) {
-	s := openTestStore(t)
-	ctx := context.Background()
-	name := "store-test-" + uuid.NewString()
-	created, err := s.CreateTarget(ctx, name, "https://example.com", "rest")
+// must and must2 unwrap a store call's result; Go only lets a multi-value
+// call be the sole argument, so a failure panics, which fails the test.
+func must[T any](v T, err error) T {
 	if err != nil {
-		t.Fatalf("create: %v", err)
+		panic(err)
 	}
-	if _, err := s.CreateTarget(ctx, strings.ToUpper(name), "https://example.com", "rest"); !errors.Is(err, store.ErrDuplicateTargetName) {
-		t.Fatalf("duplicate name: got %v, want ErrDuplicateTargetName", err)
-	}
-	got, err := s.Target(ctx, created.ID)
-	if err != nil || got.Name != name {
-		t.Fatalf("target: %+v %v", got, err)
-	}
-	updated, agentID, err := s.SetSchedule(ctx, created.ID, 60)
-	if err != nil || updated.ScheduleIntervalSeconds != 60 || agentID != nil {
-		t.Fatalf("set schedule: %+v %v %v", updated, agentID, err)
-	}
-	deleted, err := s.DeleteTarget(ctx, created.ID)
-	if err != nil || !deleted {
-		t.Fatalf("delete: %v %v", deleted, err)
-	}
-	deleted, err = s.DeleteTarget(ctx, created.ID)
-	if err != nil || deleted {
-		t.Fatalf("second delete should report not found: %v %v", deleted, err)
-	}
+	return v
 }
 
-func TestResetPasswordRejectsUnknownToken(t *testing.T) {
-	s := openTestStore(t)
-	err := s.ResetPassword(context.Background(), "not-a-real-token-hash", "hash")
-	if !errors.Is(err, store.ErrResetTokenInvalid) {
-		t.Fatalf("got %v, want ErrResetTokenInvalid", err)
-	}
-}
-
-func TestLayerFailuresAlwaysListsFourLayers(t *testing.T) {
-	s := openTestStore(t)
-	counts, err := s.LayerFailures(context.Background(), 24, uuid.NewString())
+func check(t *testing.T, err error) {
+	t.Helper()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for layer := 1; layer <= 4; layer++ {
-		if _, ok := counts[layer]; !ok {
-			t.Fatalf("layer %d missing from %v", layer, counts)
+}
+
+func newTarget(t *testing.T, s *Store, name string) probe.Target {
+	t.Helper()
+	return must(s.CreateTarget(context.Background(), name, "https://example.com", "rest"))
+}
+
+func newUser(t *testing.T, s *Store, email, role string) uuid.UUID {
+	t.Helper()
+	return must(s.CreateUser(context.Background(), email, "hash", role))
+}
+
+func TestOpenRejectsUnreachableDatabase(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := Open(ctx, "postgres://nobody:wrong@127.0.0.1:1/none?sslmode=disable&connect_timeout=1"); err == nil {
+		t.Fatal("Open must fail when the server is unreachable")
+	}
+}
+
+func TestMigrateIsIdempotentAndSeedAdminKeepsPassword(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	check(t, s.Migrate(ctx))
+	check(t, s.Ping(ctx))
+	check(t, s.SeedAdmin(ctx, "admin@example.com", "first-password"))
+	creds := must(s.CredentialsByEmail(ctx, "admin@example.com"))
+	if creds.Role != "admin" || bcrypt.CompareHashAndPassword([]byte(creds.PasswordHash), []byte("first-password")) != nil {
+		t.Fatalf("seeded admin: %+v", creds)
+	}
+	// A restart with a different configured password keeps the existing one
+	// but restores the admin role.
+	_, err := s.pg.Exec(ctx, `UPDATE users SET role='viewer' WHERE email='admin@example.com'`)
+	check(t, err)
+	check(t, s.SeedAdmin(ctx, "admin@example.com", "second-password"))
+	creds = must(s.CredentialsByEmail(ctx, "admin@example.com"))
+	if creds.Role != "admin" || bcrypt.CompareHashAndPassword([]byte(creds.PasswordHash), []byte("first-password")) != nil {
+		t.Fatalf("re-seeded admin: %+v", creds)
+	}
+}
+
+func TestUsersAndSessions(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	admin := newUser(t, s, "Admin@Example.com", "admin")
+	op := newUser(t, s, "op@example.com", "operator")
+	if _, err := s.CreateUser(ctx, "op@example.com", "hash", "viewer"); err == nil {
+		t.Fatal("duplicate email must fail")
+	}
+	if _, err := s.CreateUser(ctx, "x@example.com", "hash", "superuser"); err == nil {
+		t.Fatal("unknown role must fail")
+	}
+	if id, role := must2(s.UserByEmail(ctx, "admin@example.COM")); id != admin || role != "admin" {
+		t.Fatalf("UserByEmail is case-insensitive: %v %s", id, role)
+	}
+	if id := must(s.UserIDByEmail(ctx, "OP@example.com")); id != op {
+		t.Fatalf("UserIDByEmail: %v", id)
+	}
+	if _, err := s.UserIDByEmail(ctx, "nobody@example.com"); err == nil {
+		t.Fatal("unknown email must fail")
+	}
+	if email, role := must2(s.UserEmailRole(ctx, op)); email != "op@example.com" || role != "operator" {
+		t.Fatalf("UserEmailRole: %s %s", email, role)
+	}
+	if _, err := s.CredentialsByEmail(ctx, "admin@example.com"); err == nil {
+		t.Fatal("login lookup is exact-match, as before")
+	}
+	users := must(s.ListUsers(ctx))
+	if len(users) != 2 || users[0].Email != "Admin@Example.com" || users[1].Email != "op@example.com" {
+		t.Fatalf("ListUsers ordered by email: %+v", users)
+	}
+
+	sid := must(s.CreateSession(ctx, op, time.Now().Add(time.Hour)))
+	if email, role := must2(s.ActiveSessionUser(ctx, sid, op)); email != "op@example.com" || role != "operator" {
+		t.Fatalf("ActiveSessionUser: %s %s", email, role)
+	}
+	if _, _, err := s.ActiveSessionUser(ctx, sid, admin); err == nil {
+		t.Fatal("session must belong to the user")
+	}
+	s.TouchSession(ctx, sid)
+	expired := must(s.CreateSession(ctx, op, time.Now().Add(-time.Minute)))
+	if _, _, err := s.ActiveSessionUser(ctx, expired, op); err == nil {
+		t.Fatal("expired session must be rejected")
+	}
+	if sessions := must(s.ListSessions(ctx, op.String())); len(sessions) != 2 {
+		t.Fatalf("ListSessions: %+v", sessions)
+	}
+	if n := must(s.RevokeSession(ctx, sid, admin.String())); n != 0 {
+		t.Fatal("cannot revoke another user's session")
+	}
+	if n := must(s.RevokeSession(ctx, sid, op.String())); n != 1 {
+		t.Fatal("revoke own session")
+	}
+	if _, _, err := s.ActiveSessionUser(ctx, sid, op); err == nil {
+		t.Fatal("revoked session must be rejected")
+	}
+	if n := must(s.RevokeUserSessions(ctx, op)); n != 1 {
+		t.Fatalf("RevokeUserSessions revokes the remaining active session, got %d", n)
+	}
+
+	if n := must(s.DeleteUser(ctx, admin, admin)); n != 0 {
+		t.Fatal("an admin cannot delete themselves")
+	}
+	if n := must(s.DeleteUser(ctx, op, admin)); n != 1 {
+		t.Fatal("delete operator")
+	}
+}
+
+func must2[A, B any](a A, b B, err error) (A, B) {
+	if err != nil {
+		panic(err)
+	}
+	return a, b
+}
+
+func TestMFAAndRecoveryCodes(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	u := newUser(t, s, "u@example.com", "viewer")
+	if _, err := s.MFASecret(ctx, u); err == nil {
+		t.Fatal("no secret before setup")
+	}
+	check(t, s.StartMFASetup(ctx, u.String(), "enc:secret"))
+	if on := must(s.MFAEnabled(ctx, u.String())); on {
+		t.Fatal("setup alone must not enable MFA")
+	}
+	if _, err := s.EnabledMFASecret(ctx, u); err == nil {
+		t.Fatal("EnabledMFASecret only returns enabled secrets")
+	}
+	if got := must(s.MFASecret(ctx, u)); got != "enc:secret" {
+		t.Fatalf("MFASecret: %q", got)
+	}
+	check(t, s.EnableMFA(ctx, u, []string{"h1", "h2"}))
+	if !must(s.MFAEnabled(ctx, u.String())) || must(s.EnabledMFASecret(ctx, u)) != "enc:secret" {
+		t.Fatal("MFA should be enabled")
+	}
+	check(t, s.UseRecoveryCode(ctx, u, "h1"))
+	if err := s.UseRecoveryCode(ctx, u, "h1"); err == nil {
+		t.Fatal("a recovery code works once")
+	}
+	// Enabling again replaces the codes.
+	check(t, s.EnableMFA(ctx, u, []string{"h3"}))
+	if err := s.UseRecoveryCode(ctx, u, "h2"); err == nil {
+		t.Fatal("old codes are replaced")
+	}
+	check(t, s.DisableMFA(ctx, u))
+	if must(s.MFAEnabled(ctx, u.String())) {
+		t.Fatal("MFA should be off")
+	}
+	if err := s.UseRecoveryCode(ctx, u, "h3"); err == nil {
+		t.Fatal("codes are deleted when MFA is disabled")
+	}
+}
+
+func TestPasswordReset(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	u := newUser(t, s, "u@example.com", "viewer")
+	sid := must(s.CreateSession(ctx, u, time.Now().Add(time.Hour)))
+	check(t, s.CreatePasswordReset(ctx, u, "first"))
+	check(t, s.CreatePasswordReset(ctx, u, "second"))
+	if err := s.ResetPassword(ctx, "first", "new"); !errors.Is(err, store.ErrResetTokenInvalid) {
+		t.Fatalf("a newer reset invalidates older tokens: %v", err)
+	}
+	if err := s.ResetPassword(ctx, "unknown", "new"); !errors.Is(err, store.ErrResetTokenInvalid) {
+		t.Fatalf("unknown token: %v", err)
+	}
+	check(t, s.ResetPassword(ctx, "second", "new-hash"))
+	if err := s.ResetPassword(ctx, "second", "again"); !errors.Is(err, store.ErrResetTokenInvalid) {
+		t.Fatalf("a token works once: %v", err)
+	}
+	if creds := must(s.CredentialsByEmail(ctx, "u@example.com")); creds.PasswordHash != "new-hash" {
+		t.Fatalf("password not updated: %q", creds.PasswordHash)
+	}
+	if _, _, err := s.ActiveSessionUser(ctx, sid, u); err == nil {
+		t.Fatal("a password reset revokes existing sessions")
+	}
+}
+
+func TestAPITokensAndAudit(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	admin := newUser(t, s, "a@example.com", "admin")
+	target := newTarget(t, s, "api")
+	past := time.Now().Add(-time.Hour)
+	scoped := must(s.CreateAPIToken(ctx, "ci", "hash-1", &target.ID, []string{"gates:run"}, nil, admin.String()))
+	must(s.CreateAPIToken(ctx, "old", "hash-2", nil, []string{"probes:run"}, &past, ""))
+	tok := must(s.ActiveAPIToken(ctx, "hash-1"))
+	if tok.ID != scoped || tok.Name != "ci" || *tok.TargetID != target.ID || tok.Scopes[0] != "gates:run" {
+		t.Fatalf("ActiveAPIToken: %+v", tok)
+	}
+	if _, err := s.ActiveAPIToken(ctx, "hash-2"); err == nil {
+		t.Fatal("expired token must be rejected")
+	}
+	s.TouchAPIToken(ctx, scoped)
+	list := must(s.ListAPITokens(ctx))
+	if len(list) != 2 || list[1].LastUsedAt == nil {
+		t.Fatalf("ListAPITokens newest first with last use: %+v", list)
+	}
+	if n := must(s.RevokeAPIToken(ctx, scoped)); n != 1 {
+		t.Fatal("revoke")
+	}
+	if n := must(s.RevokeAPIToken(ctx, scoped)); n != 0 {
+		t.Fatal("revoking twice changes nothing")
+	}
+	if _, err := s.ActiveAPIToken(ctx, "hash-1"); err == nil {
+		t.Fatal("revoked token must be rejected")
+	}
+
+	s.RecordAudit(ctx, admin.String(), "a@example.com", "target.created", "target", target.ID.String(), "Created a target")
+	s.RecordAudit(ctx, "", "system", "operations.retention_run", "operations", "", "Ran cleanup")
+	s.RecordAudit(ctx, "not-a-uuid", "x", "bad", "x", "", "ignored") // failures never break the caller
+	events := must(s.ListAuditEvents(ctx))
+	if len(events) != 2 || events[0].Action != "operations.retention_run" || events[0].ResourceID != nil || *events[1].ResourceID != target.ID.String() {
+		t.Fatalf("ListAuditEvents: %+v", events)
+	}
+}
+
+func TestTargetLifecycle(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	created := newTarget(t, s, "Payments")
+	if _, err := s.CreateTarget(ctx, "PAYMENTS", "https://example.com", "rest"); !errors.Is(err, store.ErrDuplicateTargetName) {
+		t.Fatalf("duplicate name: got %v", err)
+	}
+	if _, err := s.CreateTarget(ctx, "soap", "https://example.com", "soap"); err == nil || errors.Is(err, store.ErrDuplicateTargetName) {
+		t.Fatalf("invalid type is a database error: %v", err)
+	}
+	if got := must(s.Target(ctx, created.ID)); got.Name != "Payments" || got.Type != "rest" {
+		t.Fatalf("Target: %+v", got)
+	}
+	if _, err := s.Target(ctx, uuid.New()); err == nil {
+		t.Fatal("missing target")
+	}
+	newTarget(t, s, "Search")
+	if list := must(s.ListTargets(ctx)); len(list) != 2 || list[0].Name != "Search" {
+		t.Fatalf("ListTargets newest first: %+v", list)
+	}
+	updated, agentID, err := s.SetSchedule(ctx, created.ID, 60)
+	if err != nil || updated.ScheduleIntervalSeconds != 60 || agentID != nil {
+		t.Fatalf("SetSchedule: %+v %v %v", updated, agentID, err)
+	}
+	if _, _, err := s.SetSchedule(ctx, created.ID, 10); err == nil {
+		t.Fatal("intervals under 30s are rejected by the schema")
+	}
+	sched := must(s.ScheduledTargets(ctx))
+	if len(sched) != 1 || sched[0].TargetID != created.ID || sched[0].Interval != time.Minute {
+		t.Fatalf("ScheduledTargets: %+v", sched)
+	}
+	paused := must(s.PauseTarget(ctx, created.ID))
+	if paused.ScheduleIntervalSeconds != 0 || len(must(s.ScheduledTargets(ctx))) != 0 {
+		t.Fatal("pause")
+	}
+	if _, err := s.PauseTarget(ctx, uuid.New()); err == nil {
+		t.Fatal("pause missing target")
+	}
+
+	// A target with runs and an incident can still be deleted.
+	run := must(s.StartRun(ctx, created.ID, "manual", time.Now()))
+	must(s.CreateIncident(ctx, incident.Attribution{TargetID: created.ID, RunID: run, Layer: 1, Class: "network"}))
+	if !must(s.DeleteTarget(ctx, created.ID)) {
+		t.Fatal("delete")
+	}
+	if must(s.DeleteTarget(ctx, created.ID)) {
+		t.Fatal("second delete should report not found")
+	}
+}
+
+func TestRunsResultsAndBaselines(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	tg := newTarget(t, s, "api")
+	if _, found, err := s.Baseline(ctx, tg.ID); err != nil || found {
+		t.Fatalf("no baseline yet: %v %v", found, err)
+	}
+	check(t, s.SaveBaseline(ctx, tg.ID, map[string]string{"id": "string"}))
+	shape, found, err := s.Baseline(ctx, tg.ID)
+	if err != nil || !found || shape["id"] != "string" {
+		t.Fatalf("Baseline: %v %v %v", shape, found, err)
+	}
+	if err := s.SaveBaseline(ctx, tg.ID, map[string]string{}); err == nil {
+		t.Fatal("the first baseline is kept")
+	}
+
+	started := time.Now().UTC().Add(-time.Minute)
+	runID := must(s.StartRun(ctx, tg.ID, "manual", started))
+	check(t, s.SaveResult(ctx, runID, probe.LayerResult{Layer: 2, Status: "fail", LatencyMS: 12, ErrorMessage: "401", CheckedAt: started, Diagnostics: &probe.Diagnostics{ExpectedStatus: 200, ActualStatus: 401}}))
+	check(t, s.SaveResult(ctx, runID, probe.LayerResult{Layer: 1, Status: "pass", LatencyMS: 5, CheckedAt: started}))
+	if err := s.SaveResult(ctx, runID, probe.LayerResult{Layer: 9, Status: "pass", CheckedAt: started}); err == nil {
+		t.Fatal("layer outside 1-4 is rejected")
+	}
+	check(t, s.FinishRun(ctx, runID, time.Now().UTC(), "fail"))
+	run := must(s.Run(ctx, runID))
+	if run.OverallStatus != "fail" || len(run.Results) != 2 || run.Results[0].Layer != 1 || run.Results[1].Diagnostics == nil || run.Results[1].Diagnostics.ActualStatus != 401 {
+		t.Fatalf("Run: %+v", run)
+	}
+	later := started.Add(30 * time.Second)
+	empty := must(s.InsertCompletedRun(ctx, tg.ID, "agent:x", later, later, "pass"))
+	if r := must(s.Run(ctx, empty)); r.Results != nil || r.OverallStatus != "pass" {
+		t.Fatalf("run without results: %+v", r)
+	}
+	if _, err := s.Run(ctx, uuid.New()); err == nil {
+		t.Fatal("missing run")
+	}
+	if runs := must(s.ListRuns(ctx, tg.ID)); len(runs) != 2 || runs[0].ID != empty {
+		t.Fatalf("ListRuns newest first: %+v", runs)
+	}
+}
+
+func TestDeploymentsAndIncidents(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	tg := newTarget(t, s, "api")
+	if _, err := s.RecentDeployment(ctx, tg.ID); err == nil {
+		t.Fatal("no deployment yet")
+	}
+	check(t, s.RecordDeployment(ctx, tg.ID, "v1", "ci", time.Now().Add(-2*time.Hour), "github", "d-old"))
+	if _, err := s.RecentDeployment(ctx, tg.ID); err == nil {
+		t.Fatal("deployments older than 30 minutes do not count")
+	}
+	check(t, s.RecordDeployment(ctx, tg.ID, "v2", "ci", time.Now().Add(-5*time.Minute), "github", "d-new"))
+	check(t, s.RecordDeployment(ctx, tg.ID, "v2-dup", "ci", time.Now(), "github", "d-new")) // repeated delivery ignored
+	dep := must(s.RecentDeployment(ctx, tg.ID))
+
+	run := must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
+	a := incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 3, Class: "contract", DeployID: &dep.ID, DeployDeltaMins: 5}
+	if n := must(s.TouchOpenIncident(ctx, a)); n != 0 {
+		t.Fatal("nothing to touch yet")
+	}
+	if _, err := s.LatestOpenIncident(ctx, tg.ID, 3); err == nil {
+		t.Fatal("no open incident yet")
+	}
+	id := must(s.CreateIncident(ctx, a))
+	if n := must(s.TouchOpenIncident(ctx, a)); n != 1 {
+		t.Fatal("touch open incident")
+	}
+	if got := must(s.LatestOpenIncident(ctx, tg.ID, 3)); got != id {
+		t.Fatalf("LatestOpenIncident: %v", got)
+	}
+	if target, count := must2(s.IncidentFailureCount(ctx, id)); target != tg.ID || count != 2 {
+		t.Fatalf("IncidentFailureCount: %v %d", target, count)
+	}
+	list := must(s.ListIncidents(ctx))
+	if len(list) != 1 || list[0].TargetName != "api" || list[0].FailureCount != 2 || *list[0].NearestDeployID != dep.ID || list[0].Status != "open" {
+		t.Fatalf("ListIncidents: %+v", list)
+	}
+	if n := must(s.AcknowledgeIncident(ctx, id, "sam", "looking")); n != 1 {
+		t.Fatal("acknowledge")
+	}
+	if n := must(s.ResolveIncident(ctx, id, "fixed")); n != 1 {
+		t.Fatal("resolve")
+	}
+	if n := must(s.AcknowledgeIncident(ctx, id, "sam", "")); n != 0 {
+		t.Fatal("a resolved incident cannot be acknowledged")
+	}
+	if n := must(s.ResolveIncident(ctx, id, "")); n != 0 {
+		t.Fatal("resolving twice changes nothing")
+	}
+	got := must(s.ListIncidents(ctx))[0]
+	if got.Status != "resolved" || *got.Owner != "sam" || *got.ResolutionNote != "fixed" || got.ResolvedAt == nil {
+		t.Fatalf("resolved incident: %+v", got)
+	}
+
+	second := must(s.CreateIncident(ctx, incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 1, Class: "network"}))
+	s.ResolveOpenIncidents(ctx, tg.ID, time.Now())
+	if _, err := s.LatestOpenIncident(ctx, tg.ID, 1); err == nil {
+		t.Fatalf("ResolveOpenIncidents should resolve %v", second)
+	}
+}
+
+func TestAlertRulesAndDeliveries(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	tg := newTarget(t, s, "api")
+	first := must(s.CreateAlertRule(ctx, tg.ID, "pager", 1, "enc:v1:abc", "ops@example.com", true))
+	must(s.CreateAlertRule(ctx, tg.ID, "legacy", 3, "https://hooks.example.com/x", "", true))
+	must(s.CreateAlertRule(ctx, tg.ID, "off", 1, "enc:v1:def", "", false))
+	if _, err := s.CreateAlertRule(ctx, uuid.New(), "orphan", 1, "x", "", true); err == nil {
+		t.Fatal("rule for a missing target")
+	}
+	if rules := must(s.RulesForFailure(ctx, tg.ID, 1)); len(rules) != 1 || rules[0].ID != first || *rules[0].EmailTo != "ops@example.com" {
+		t.Fatalf("RulesForFailure counts only enabled rules at their threshold: %+v", rules)
+	}
+	if rules := must(s.RulesForFailure(ctx, tg.ID, 2)); len(rules) != 0 {
+		t.Fatalf("no rule at threshold 2: %+v", rules)
+	}
+	if r := must(s.Rule(ctx, first)); r.Name != "pager" || r.Webhook != "enc:v1:abc" {
+		t.Fatalf("Rule: %+v", r)
+	}
+	if _, err := s.Rule(ctx, uuid.New()); err == nil {
+		t.Fatal("missing rule")
+	}
+	plain := must(s.PlaintextWebhookRules(ctx))
+	if len(plain) != 1 || plain[0].Webhook != "https://hooks.example.com/x" {
+		t.Fatalf("PlaintextWebhookRules: %+v", plain)
+	}
+	check(t, s.SetRuleWebhook(ctx, plain[0].ID, "enc:v1:xyz"))
+	if len(must(s.PlaintextWebhookRules(ctx))) != 0 {
+		t.Fatal("all webhooks encrypted")
+	}
+	if rules := must(s.ListAlertRules(ctx)); len(rules) != 3 || rules[0].Name != "off" || rules[0].Enabled {
+		t.Fatalf("ListAlertRules newest first: %+v", rules)
+	}
+
+	run := must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
+	inc := must(s.CreateIncident(ctx, incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 1, Class: "network"}))
+	s.RecordDelivery(ctx, alert.Delivery{RuleID: first, IncidentID: &inc, Channel: "webhook", Status: "failed", Attempt: 1, ResponseStatus: 500, Message: "server error"})
+	s.RecordDelivery(ctx, alert.Delivery{RuleID: first, Channel: "email", Status: "sent", Attempt: 1})
+	deliveries := must(s.ListAlertDeliveries(ctx, first))
+	if len(deliveries) != 2 {
+		t.Fatalf("ListAlertDeliveries: %+v", deliveries)
+	}
+	for _, d := range deliveries {
+		switch d.Channel {
+		case "webhook":
+			if *d.ResponseStatus != 500 || *d.ErrorMessage != "server error" || *d.IncidentID != inc {
+				t.Fatalf("webhook delivery: %+v", d)
+			}
+		case "email":
+			if d.ResponseStatus != nil || d.ErrorMessage != nil || d.IncidentID != nil {
+				t.Fatalf("zero status and empty message are stored as NULL: %+v", d)
+			}
 		}
+	}
+	if n := must(s.DeleteAlertRule(ctx, first)); n != 1 {
+		t.Fatal("delete rule")
+	}
+	if n := must(s.DeleteAlertRule(ctx, first)); n != 0 {
+		t.Fatal("delete twice")
+	}
+}
+
+func TestAgentsAndWorkflows(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	tg := newTarget(t, s, "internal")
+	agent := must(s.CreateAgent(ctx, "edge", "key-hash"))
+	if _, err := s.CreateAgent(ctx, "edge", "other-hash"); err == nil {
+		t.Fatal("agent names are unique")
+	}
+	if got := must(s.ActiveAgentID(ctx, "key-hash")); got != agent {
+		t.Fatalf("ActiveAgentID: %v", got)
+	}
+	if !must(s.AgentActive(ctx, agent)) || must(s.AgentActive(ctx, uuid.New())) {
+		t.Fatal("AgentActive")
+	}
+	if _, _, err := s.SetSchedule(ctx, tg.ID, 60); err != nil {
+		t.Fatal(err)
+	}
+	if interval := must(s.AssignAgent(ctx, tg.ID, &agent)); interval != 60 {
+		t.Fatalf("AssignAgent returns the interval: %d", interval)
+	}
+	if _, err := s.AssignAgent(ctx, uuid.New(), &agent); err == nil {
+		t.Fatal("assign to a missing target")
+	}
+	if len(must(s.ScheduledTargets(ctx))) != 0 {
+		t.Fatal("agent-run targets are not scheduled by the server")
+	}
+	if !must(s.TargetAssignedTo(ctx, tg.ID, agent)) || must(s.TargetAssignedTo(ctx, tg.ID, uuid.New())) {
+		t.Fatal("TargetAssignedTo")
+	}
+	if _, agentID, err := s.SetSchedule(ctx, tg.ID, 120); err != nil || agentID == nil || *agentID != agent {
+		t.Fatalf("SetSchedule reports the agent: %v %v", agentID, err)
+	}
+	if ts := must(s.AgentTargets(ctx, agent)); len(ts) != 1 || ts[0].ID != tg.ID {
+		t.Fatalf("AgentTargets: %+v", ts)
+	}
+	s.TouchAgent(ctx, agent)
+	agents := must(s.ListAgents(ctx))
+	if len(agents) != 1 || agents[0].AssignedTargets != 1 || agents[0].LastSeenAt == nil {
+		t.Fatalf("ListAgents: %+v", agents)
+	}
+	must(s.AssignAgent(ctx, tg.ID, nil))
+	if n := must(s.RevokeAgent(ctx, agent)); n != 1 {
+		t.Fatal("revoke")
+	}
+	if n := must(s.RevokeAgent(ctx, agent)); n != 0 {
+		t.Fatal("revoke twice")
+	}
+	if _, err := s.ActiveAgentID(ctx, "key-hash"); err == nil {
+		t.Fatal("revoked agent key must be rejected")
+	}
+
+	wf := must(s.CreateWorkflow(ctx, tg.ID, "login", []byte(`[{"path":"/login"}]`)))
+	if _, err := s.CreateWorkflow(ctx, uuid.New(), "x", []byte(`[]`)); err == nil {
+		t.Fatal("workflow for a missing target")
+	}
+	if list := must(s.ListWorkflows(ctx)); len(list) != 1 || list[0].TargetName != "internal" || !strings.Contains(string(list[0].Steps), "/login") {
+		t.Fatalf("ListWorkflows: %+v", list)
+	}
+	targetID, steps, err := s.Workflow(ctx, wf)
+	if err != nil || targetID != tg.ID || !strings.Contains(string(steps), "/login") {
+		t.Fatalf("Workflow: %v %s %v", targetID, steps, err)
+	}
+	s.RecordWorkflowRun(ctx, wf, time.Now(), time.Now(), "pass", []byte(`[]`))
+	var runs int
+	check(t, s.pg.QueryRow(ctx, `SELECT count(*) FROM transaction_runs WHERE workflow_id=$1`, wf).Scan(&runs))
+	if runs != 1 {
+		t.Fatalf("RecordWorkflowRun stored %d runs", runs)
+	}
+	if n := must(s.DeleteWorkflow(ctx, wf)); n != 1 {
+		t.Fatal("delete workflow")
+	}
+	if n := must(s.DeleteWorkflow(ctx, wf)); n != 0 {
+		t.Fatal("delete twice")
+	}
+}
+
+// seedRun records a finished run with one result per layer status given.
+func seedRun(t *testing.T, s *Store, target uuid.UUID, at time.Time, status string, latency int, layerStatus ...string) {
+	t.Helper()
+	ctx := context.Background()
+	id := must(s.InsertCompletedRun(ctx, target, "manual", at, at, status))
+	for i, ls := range layerStatus {
+		check(t, s.SaveResult(ctx, id, probe.LayerResult{Layer: i + 1, Status: ls, LatencyMS: latency, CheckedAt: at}))
+	}
+}
+
+func TestAnalytics(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	a := newTarget(t, s, "alpha")
+	b := newTarget(t, s, "beta")
+	now := time.Now().UTC()
+	seedRun(t, s, a.ID, now.Add(-10*time.Minute), "pass", 10, "pass", "pass") // run latency 20
+	seedRun(t, s, a.ID, now.Add(-90*time.Minute), "fail", 30, "pass", "fail") // run latency 60
+	seedRun(t, s, a.ID, now.Add(-30*time.Hour), "pass", 100, "pass")          // outside 24h
+	seedRun(t, s, b.ID, now.Add(-20*time.Minute), "fail", 5, "fail", "skip")  // run latency 10
+	must(s.StartRun(ctx, b.ID, "manual", now.Add(-time.Minute)))              // still running
+
+	stats := must(s.WindowStats(ctx, 24))
+	if len(stats) != 2 || stats[0].Name != "alpha" {
+		t.Fatalf("WindowStats ordered by name: %+v", stats)
+	}
+	if st := stats[0]; st.Runs != 2 || st.Passed != 1 || st.Failed != 1 || st.UptimePercent != 50 || st.AverageLatencyMS != 40 {
+		t.Fatalf("alpha 24h: %+v", st)
+	}
+	if st := stats[1]; st.Runs != 2 || st.Failed != 1 || st.Passed != 0 {
+		t.Fatalf("beta 24h counts the running run: %+v", st)
+	}
+	if st := must(s.WindowStats(ctx, 168))[0]; st.Runs != 3 {
+		t.Fatalf("alpha 7d: %+v", st)
+	}
+
+	if meta := s.TargetSummaries(ctx); len(meta) != 2 || meta[a.ID].BaseURL != "https://example.com" {
+		t.Fatalf("TargetSummaries: %+v", meta)
+	}
+	latest := s.LatestRuns(ctx)
+	if latest[a.ID].Status != "pass" || latest[b.ID].Status != "fail" {
+		t.Fatalf("LatestRuns ignores running runs: %+v", latest)
+	}
+	hourly := s.HourlyCounts(ctx, now, 24)
+	if hourly[a.ID][0] != [2]int{1, 0} || hourly[a.ID][1] != [2]int{0, 1} || hourly[b.ID][0] != [2]int{0, 1} {
+		t.Fatalf("HourlyCounts: %+v", hourly)
+	}
+
+	points := must(s.Trends(ctx, "hour", 24, ""))
+	total := 0
+	for _, p := range points {
+		total += p.Total
+	}
+	if total != 4 {
+		t.Fatalf("Trends over all targets: %+v", points)
+	}
+	if pts := must(s.Trends(ctx, "day", 168, a.ID.String())); sumTotals(pts) != 3 {
+		t.Fatalf("Trends for one target: %+v", pts)
+	}
+	layers := must(s.LayerFailures(ctx, 24, ""))
+	if layers[1] != 1 || layers[2] != 1 || layers[3] != 0 || layers[4] != 0 {
+		t.Fatalf("LayerFailures: %+v", layers)
+	}
+	if l := must(s.LayerFailures(ctx, 24, a.ID.String())); l[1] != 0 || l[2] != 1 {
+		t.Fatalf("LayerFailures for one target: %+v", l)
+	}
+
+	if _, _, err := s.SLO(ctx, a.ID); err == nil {
+		t.Fatal("no SLO yet")
+	}
+	check(t, s.UpsertSLO(ctx, a.ID, 99.5, 24))
+	check(t, s.UpsertSLO(ctx, a.ID, 99.9, 168))
+	if pct, window := must2(s.SLO(ctx, a.ID)); pct != 99.9 || window != 168 {
+		t.Fatalf("SLO: %v %d", pct, window)
+	}
+	if err := s.UpsertSLO(ctx, a.ID, 100, 24); err == nil {
+		t.Fatal("100% is rejected by the schema")
+	}
+	if total, passed := s.RunCounts(ctx, a.ID, 168); total != 3 || passed != 2 {
+		t.Fatalf("RunCounts: %d %d", total, passed)
+	}
+	windows := s.SLOWindows(ctx)
+	if len(windows) != 1 || windows[0].TargetID != a.ID || windows[0].Total != 3 || windows[0].Passed != 2 || windows[0].WindowHours != 168 {
+		t.Fatalf("SLOWindows: %+v", windows)
+	}
+
+	agent := must(s.CreateAgent(ctx, "edge", "k"))
+	must(s.CreateAlertRule(ctx, a.ID, "on", 1, "enc:v1:x", "", true))
+	must(s.CreateAlertRule(ctx, a.ID, "off", 1, "enc:v1:x", "", false))
+	if c := s.OperationsCounts(ctx); c.Targets != 2 || c.EnabledAlertRules != 1 || c.ActiveAgents != 1 {
+		t.Fatalf("OperationsCounts: %+v (agent %v)", c, agent)
+	}
+}
+
+func sumTotals(points []store.TrendPoint) int {
+	n := 0
+	for _, p := range points {
+		n += p.Total
+	}
+	return n
+}
+
+func TestCleanupRetention(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	tg := newTarget(t, s, "api")
+	u := newUser(t, s, "u@example.com", "viewer")
+	old := time.Now().Add(-100 * 24 * time.Hour)
+	oldRun := must(s.InsertCompletedRun(ctx, tg.ID, "manual", old, old, "fail"))
+	must(s.CreateIncident(ctx, incident.Attribution{TargetID: tg.ID, RunID: oldRun, Layer: 1, Class: "network"}))
+	seedRun(t, s, tg.ID, time.Now(), "pass", 1, "pass")
+	must(s.CreateSession(ctx, u, old))
+	must(s.CreateSession(ctx, u, time.Now().Add(time.Hour)))
+	s.RecordAudit(ctx, "", "system", "a", "x", "", "kept")
+	_, err := s.pg.Exec(ctx, `INSERT INTO audit_events(actor_email,action,resource_type,summary,created_at) VALUES('system','old','x','old',$1)`, old)
+	check(t, err)
+
+	check(t, s.CleanupRetention(ctx, 90))
+	if runs := must(s.ListRuns(ctx, tg.ID)); len(runs) != 1 {
+		t.Fatalf("old runs deleted: %+v", runs)
+	}
+	if len(must(s.ListIncidents(ctx))) != 0 {
+		t.Fatal("incidents of deleted runs are deleted")
+	}
+	if len(must(s.ListSessions(ctx, u.String()))) != 1 {
+		t.Fatal("long-expired sessions deleted")
+	}
+	if ev := must(s.ListAuditEvents(ctx)); len(ev) != 1 || ev[0].Summary != "kept" {
+		t.Fatalf("old audit events deleted: %+v", ev)
 	}
 }
