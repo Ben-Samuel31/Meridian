@@ -1,0 +1,9 @@
+{
+  "name": "meridian-e2e-ui",
+  "private": true,
+  "type": "module",
+  "description": "Dashboard check for scripts/e2e.sh",
+  "dependencies": {
+    "playwright": "1.63.0"
+  }
+}

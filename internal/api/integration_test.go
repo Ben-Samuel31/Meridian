@@ -376,6 +376,17 @@ func TestAPIIntegration(t *testing.T) {
 	if len(incidents) != 1 || obj(incidents[0])["nearest_deploy_id"] == nil {
 		t.Fatalf("incident should be correlated with the deployment: %v", incidents)
 	}
+	// The deployment went out moments before the first-ever run failed at L3:
+	// recency 1.0 x contract fit 1.0 x no earlier run 0.7 = 70, high.
+	causes := list(obj(incidents[0])["causes"])
+	top := obj(causes[0])
+	if len(causes) != 2 || top["kind"] != "deployment" || top["deployment_version"] != "v42" || top["confidence"] != float64(70) || top["level"] != "high" ||
+		!strings.Contains(str(top["reason"]), "Deployment v42 by ci went out less than a minute before this contract (L3) failure") || obj(causes[1])["kind"] != "target" {
+		t.Fatalf("ranked causes: %v", causes)
+	}
+	if !strings.HasPrefix(str(failed["verdict"]), "contract failure. Most likely cause: Deployment v42 (high confidence, 70%).") {
+		t.Fatalf("run verdict: %v", failed["verdict"])
+	}
 
 	// Scoped API tokens.
 	api.call("POST", "/api-tokens", admin, map[string]any{"name": "ci", "scopes": []string{"admin"}}, 400)

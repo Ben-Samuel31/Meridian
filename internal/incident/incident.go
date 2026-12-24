@@ -1,11 +1,10 @@
-// Package incident turns failed probe runs into incidents, attributes each
-// failure to the failing layer and to any deployment in the preceding 30
-// minutes, and triggers alerts.
+// Package incident turns failed probe runs into incidents, ranks the likely
+// causes of each failure (see attribution.go and docs/ATTRIBUTION.md), and
+// triggers alerts.
 package incident
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,28 +13,27 @@ import (
 // Classes maps a failed layer to the incident's attribution.
 var Classes = map[int]string{1: "network", 2: "auth", 3: "contract", 4: "data"}
 
-// Deployment is the most recent deployment of a target.
-type Deployment struct {
-	ID         uuid.UUID
-	DeployedAt time.Time
-}
-
 // Attribution is what an incident records about a failure.
 type Attribution struct {
 	TargetID, RunID uuid.UUID
 	Layer           int
 	Class           string
+	// DeployID and DeployDeltaMins name the best-supported deployment, when
+	// one reaches medium confidence.
 	DeployID        *uuid.UUID
 	DeployDeltaMins int
+	// Causes are the ranked likely causes.
+	Causes []Cause
 }
 
 // Store is the persistence the service needs.
 type Store interface {
-	// RecentDeployment returns the latest deployment of targetID in the last
-	// 30 minutes, or an error when there is none.
-	RecentDeployment(ctx context.Context, targetID uuid.UUID) (Deployment, error)
+	// AttributionEvidence returns the target's deployments in the
+	// DeploymentLookback before at (newest first, at most MaxDeployments),
+	// and how many other targets are failing at at.
+	AttributionEvidence(ctx context.Context, targetID uuid.UUID, at time.Time) (Evidence, error)
 	// TouchOpenIncident updates the open incident for the target and layer, if
-	// any, with the new run, and increments its failure count. It returns the
+	// any, with the new run and attribution, and increments its failure count. It returns the
 	// number of incidents updated.
 	TouchOpenIncident(ctx context.Context, a Attribution) (int64, error)
 	// LatestOpenIncident returns the most recently seen open incident for the target and layer.
@@ -62,14 +60,6 @@ func NewService(store Store, notifier Notifier) *Service {
 	return &Service{store: store, notifier: notifier, now: time.Now}
 }
 
-// Verdict is the one-line explanation shown with a failed run.
-func Verdict(class string, deploy *Deployment, deltaMins int) string {
-	if deploy == nil {
-		return fmt.Sprintf("%s failure; no deployment in the last 30 minutes", class)
-	}
-	return fmt.Sprintf("%s failure correlated with deployment %s (%d minutes ago)", class, deploy.ID.String(), deltaMins)
-}
-
 // RecordFailure opens a new incident, or adds to the open one for the same
 // target and layer, then dispatches alerts. Alerts are only sent when the
 // incident was recorded successfully.
@@ -86,15 +76,33 @@ func (s *Service) RecordRecovery(ctx context.Context, targetID uuid.UUID, at tim
 	s.store.ResolveOpenIncidents(ctx, targetID, at)
 }
 
-func (s *Service) attribute(ctx context.Context, targetID, runID uuid.UUID, layer int) (uuid.UUID, string, error) {
-	a := Attribution{TargetID: targetID, RunID: runID, Layer: layer, Class: Classes[layer]}
-	var deploy *Deployment
-	if d, err := s.store.RecentDeployment(ctx, targetID); err == nil {
-		deploy = &d
-		a.DeployID = &d.ID
-		a.DeployDeltaMins = int(s.now().Sub(d.DeployedAt).Minutes())
+// Attribute ranks the likely causes of a failure of targetID at layer.
+// When the history cannot be loaded the failure is still attributed, from
+// the failed layer alone.
+func (s *Service) Attribute(ctx context.Context, targetID uuid.UUID, layer int) Attribution {
+	at := s.now()
+	e, err := s.store.AttributionEvidence(ctx, targetID, at)
+	if err != nil {
+		e = Evidence{Unavailable: true}
 	}
-	verdict := Verdict(a.Class, deploy, a.DeployDeltaMins)
+	e.Layer, e.At = layer, at
+	a := Attribution{TargetID: targetID, Layer: layer, Class: Classes[layer], Causes: Score(e)}
+	best := -1
+	for i, c := range a.Causes {
+		if c.Kind == KindDeployment && c.Confidence >= MediumConfidence && (best < 0 || c.Confidence > a.Causes[best].Confidence) {
+			best = i
+		}
+	}
+	if best >= 0 {
+		a.DeployID, a.DeployDeltaMins = a.Causes[best].DeploymentID, *a.Causes[best].MinutesBefore
+	}
+	return a
+}
+
+func (s *Service) attribute(ctx context.Context, targetID, runID uuid.UUID, layer int) (uuid.UUID, string, error) {
+	a := s.Attribute(ctx, targetID, layer)
+	a.RunID = runID
+	verdict := Summary(layer, a.Causes)
 	updated, err := s.store.TouchOpenIncident(ctx, a)
 	if err != nil {
 		return uuid.Nil, verdict, err

@@ -5,6 +5,7 @@ package postgres
 import (
 	"context"
 	"embed"
+	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
@@ -35,14 +36,23 @@ func (s *Store) Close() { s.pg.Close() }
 // Ping checks that PostgreSQL is reachable.
 func (s *Store) Ping(ctx context.Context) error { return s.pg.Ping(ctx) }
 
-// Migrate applies the schema. The migration is idempotent.
+// Migrate applies every migration in name order. Each migration is
+// idempotent, so Migrate runs at every start.
 func (s *Store) Migrate(ctx context.Context) error {
-	b, err := migrations.ReadFile("migrations/001_initial.sql")
+	entries, err := migrations.ReadDir("migrations")
 	if err != nil {
 		return err
 	}
-	_, err = s.pg.Exec(ctx, string(b))
-	return err
+	for _, entry := range entries { // ReadDir returns entries sorted by name
+		b, err := migrations.ReadFile("migrations/" + entry.Name())
+		if err != nil {
+			return err
+		}
+		if _, err = s.pg.Exec(ctx, string(b)); err != nil {
+			return fmt.Errorf("migration %s: %w", entry.Name(), err)
+		}
+	}
+	return nil
 }
 
 // SeedAdmin creates the configured administrator, or restores the admin role

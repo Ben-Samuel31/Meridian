@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/meridian-observability/meridian/internal/incident"
 )
 
 // Sentinel errors that the API maps to specific responses.
@@ -84,6 +86,9 @@ type Incident struct {
 	CreatedAt, FirstSeenAt, LastSeenAt         time.Time
 	ResolvedAt, AcknowledgedAt                 *time.Time
 	Owner, AcknowledgementNote, ResolutionNote *string
+	// Causes are the ranked likely causes; empty for incidents recorded
+	// before attribution scoring existed.
+	Causes []incident.Cause
 }
 
 // AlertRule is an alert rule as listed; Webhook is the stored (encrypted) value.

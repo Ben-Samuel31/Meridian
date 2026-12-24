@@ -63,3 +63,39 @@ jobs:
 
       - name: Compose image build
         run: docker compose build
+
+  e2e:
+    # The complete stack in Docker with a real private-network agent; see
+    # scripts/e2e.sh and docs/ATTRIBUTION.md.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: e2e/ui/package-lock.json
+
+      - name: Install the dashboard check's browser
+        working-directory: e2e/ui
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: End-to-end tests (stack, agent, attribution scenarios, dashboard)
+        run: scripts/e2e.sh
+
+      - name: Upload e2e artifacts (screenshots, service logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-artifacts
+          path: e2e-artifacts/
+          if-no-files-found: ignore

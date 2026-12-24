@@ -242,3 +242,51 @@ only the integration tests reach.
 Observed and kept as is, since it is existing behaviour: the deployment
 webhook accepts a signature with or without the `sha256=` prefix. The HMAC
 must still match exactly, compared in constant time.
+
+## D15. Attribution is a ranked, scored list; the old fields keep a narrower meaning
+
+Task 3 replaces the fixed "deployment in the last 30 minutes" rule with
+`incident.Score` (see `docs/ATTRIBUTION.md`). Decisions made along the way:
+
+- **Pure function plus one evidence query.** `Score(Evidence) []Cause` does
+  no I/O. The store loads all the evidence in `AttributionEvidence`. The
+  rules can then be tested exhaustively, with exact numbers, without a
+  database, and the database query is tested separately against real
+  PostgreSQL.
+- **Three kinds of cause**: deployment (one per recent deployment), shared
+  outage, and this target. "This target" is always listed, so an incident
+  never has no explanation. It is capped at 50, because the failed layer
+  alone is weak evidence.
+- **Added input: runs passed since the deployment.** The plan listed the
+  failed layer, time since the deployment, health before it, and other
+  targets failing. A target that kept passing after a release was very
+  unlikely to be broken by it. Without this input, a deployment 20 minutes
+  earlier would still score high after ten green checks.
+- **"Failing at the same time"** means another target's *latest* finished run
+  in the 15 minutes before the failure failed. Counting any failure in the
+  window would keep blaming an outage after the other targets had recovered.
+- **Stored as JSONB on the incident** (`incidents.causes`, migration 002)
+  rather than in a separate table. The list is small, is always read with
+  its incident, and is replaced as a whole when a repeat failure re-scores
+  it. `Migrate` now applies every migration file in name order. Each file
+  stays idempotent.
+- **Behaviour changes, kept deliberately:**
+  - `nearest_deploy_id` / `deploy_delta_mins` now name the best-scoring
+    deployment only when it reaches medium confidence (≥ 40), and it may be
+    up to 24 hours old. Before, they named any deployment in the last 30
+    minutes, however weak the link.
+  - A failed run's `verdict` now reads "contract failure. Most likely
+    cause: …" instead of "… correlated with deployment …".
+  - Incidents recorded before the migration have an empty `causes` list.
+    The dashboard falls back to the old one-line text for them.
+- **If the evidence cannot be loaded,** the incident is still recorded and
+  alerted, with one low-confidence cause that says so. A database hiccup
+  must not lose an incident.
+- **End-to-end test through a real agent.** The test's upstream API sits on
+  a private Docker network at 203.0.113.10 (TEST-NET-3), which only the agent
+  joins. Server-side probes would need a reachable public API, and SSRF
+  protection rightly refuses private addresses. The agent path is how
+  Meridian monitors private APIs in production, so the test runs real code
+  end to end without loosening any check.
+- **Not in v1:** alert webhooks and emails do not yet include the causes,
+  and deployments of other targets are not considered.

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,17 +14,60 @@ import (
 
 // This file holds incidents, alert rules and alert deliveries.
 
-// RecentDeployment implements incident.Store.
-func (s *Store) RecentDeployment(ctx context.Context, targetID uuid.UUID) (incident.Deployment, error) {
-	var d incident.Deployment
-	err := s.pg.QueryRow(ctx, `SELECT id,deployed_at FROM deployment_events WHERE target_id=$1 AND deployed_at <= now() AND deployed_at >= now() - interval '30 minutes' ORDER BY deployed_at DESC LIMIT 1`, targetID).Scan(&d.ID, &d.DeployedAt)
-	return d, err
+// AttributionEvidence implements incident.Store. For each of the target's
+// deployments in the lookback before at it reads whether the last finished
+// run before the deployment passed, and how many runs passed after it; it
+// then counts other targets whose latest run in the simultaneous window
+// failed.
+func (s *Store) AttributionEvidence(ctx context.Context, targetID uuid.UUID, at time.Time) (incident.Evidence, error) {
+	var e incident.Evidence
+	rows, err := s.pg.Query(ctx, `
+SELECT d.id, d.version, COALESCE(d.deployed_by,''), d.deployed_at,
+       (SELECT r.overall_status='pass' FROM probe_runs r
+         WHERE r.target_id=d.target_id AND r.overall_status IN ('pass','fail') AND r.started_at < d.deployed_at
+         ORDER BY r.started_at DESC LIMIT 1),
+       (SELECT COUNT(*) FROM probe_runs r
+         WHERE r.target_id=d.target_id AND r.overall_status='pass' AND r.started_at >= d.deployed_at AND r.started_at <= $2::timestamptz)
+  FROM deployment_events d
+ WHERE d.target_id=$1 AND d.deployed_at <= $2::timestamptz AND d.deployed_at > $2::timestamptz - $3::float8 * interval '1 second'
+ ORDER BY d.deployed_at DESC
+ LIMIT $4`, targetID, at, incident.DeploymentLookback.Seconds(), incident.MaxDeployments)
+	if err != nil {
+		return e, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var d incident.DeploymentEvidence
+		if err := rows.Scan(&d.ID, &d.Version, &d.DeployedBy, &d.DeployedAt, &d.HealthyBefore, &d.PassesSince); err != nil {
+			return e, err
+		}
+		e.Deployments = append(e.Deployments, d)
+	}
+	if err := rows.Err(); err != nil {
+		return e, err
+	}
+	err = s.pg.QueryRow(ctx, `
+SELECT COUNT(*) FILTER (WHERE overall_status='fail'), COUNT(*) FROM (
+  SELECT DISTINCT ON (target_id) target_id, overall_status FROM probe_runs
+   WHERE target_id <> $1 AND overall_status IN ('pass','fail')
+     AND finished_at > $2::timestamptz - $3::float8 * interval '1 second' AND finished_at <= $2::timestamptz
+   ORDER BY target_id, started_at DESC) latest`, targetID, at, incident.SimultaneousWindow.Seconds()).Scan(&e.OthersFailing, &e.OthersActive)
+	return e, err
 }
 
 // TouchOpenIncident implements incident.Store.
 func (s *Store) TouchOpenIncident(ctx context.Context, a incident.Attribution) (int64, error) {
-	tag, err := s.pg.Exec(ctx, `UPDATE incidents SET run_id=$1,attributed_to=$2,nearest_deploy_id=$3,deploy_delta_mins=$4,last_seen_at=now(),failure_count=failure_count+1 WHERE target_id=$5 AND failed_layer=$6 AND status='open'`, a.RunID, a.Class, a.DeployID, a.DeployDeltaMins, a.TargetID, a.Layer)
+	tag, err := s.pg.Exec(ctx, `UPDATE incidents SET run_id=$1,attributed_to=$2,nearest_deploy_id=$3,deploy_delta_mins=$4,causes=$5,last_seen_at=now(),failure_count=failure_count+1 WHERE target_id=$6 AND failed_layer=$7 AND status='open'`, a.RunID, a.Class, a.DeployID, a.DeployDeltaMins, causesJSON(a.Causes), a.TargetID, a.Layer)
 	return tag.RowsAffected(), err
+}
+
+// causesJSON encodes causes for the causes column; nil becomes [].
+func causesJSON(causes []incident.Cause) []byte {
+	if causes == nil {
+		causes = []incident.Cause{}
+	}
+	b, _ := json.Marshal(causes)
+	return b
 }
 
 // LatestOpenIncident implements incident.Store.
@@ -36,7 +80,7 @@ func (s *Store) LatestOpenIncident(ctx context.Context, targetID uuid.UUID, laye
 // CreateIncident implements incident.Store.
 func (s *Store) CreateIncident(ctx context.Context, a incident.Attribution) (uuid.UUID, error) {
 	var id uuid.UUID
-	err := s.pg.QueryRow(ctx, `INSERT INTO incidents(target_id,run_id,failed_layer,attributed_to,nearest_deploy_id,deploy_delta_mins,created_at,first_seen_at,last_seen_at,failure_count) VALUES($1,$2,$3,$4,$5,$6,now(),now(),now(),1) RETURNING id`, a.TargetID, a.RunID, a.Layer, a.Class, a.DeployID, a.DeployDeltaMins).Scan(&id)
+	err := s.pg.QueryRow(ctx, `INSERT INTO incidents(target_id,run_id,failed_layer,attributed_to,nearest_deploy_id,deploy_delta_mins,causes,created_at,first_seen_at,last_seen_at,failure_count) VALUES($1,$2,$3,$4,$5,$6,$7,now(),now(),now(),1) RETURNING id`, a.TargetID, a.RunID, a.Layer, a.Class, a.DeployID, a.DeployDeltaMins, causesJSON(a.Causes)).Scan(&id)
 	return id, err
 }
 
@@ -47,7 +91,7 @@ func (s *Store) ResolveOpenIncidents(ctx context.Context, targetID uuid.UUID, at
 
 // ListIncidents returns up to 100 incidents, unresolved first, most recently seen first.
 func (s *Store) ListIncidents(ctx context.Context) ([]store.Incident, error) {
-	rows, err := s.pg.Query(ctx, `SELECT i.id,i.target_id,i.run_id,i.failed_layer,i.attributed_to,i.nearest_deploy_id,i.deploy_delta_mins,i.created_at,i.status,i.first_seen_at,i.last_seen_at,i.resolved_at,i.failure_count,i.owner,i.acknowledged_at,i.acknowledgement_note,i.resolution_note,t.name FROM incidents i JOIN targets t ON t.id=i.target_id ORDER BY CASE WHEN i.status='resolved' THEN 1 ELSE 0 END,i.last_seen_at DESC LIMIT 100`)
+	rows, err := s.pg.Query(ctx, `SELECT i.id,i.target_id,i.run_id,i.failed_layer,i.attributed_to,i.nearest_deploy_id,i.deploy_delta_mins,i.created_at,i.status,i.first_seen_at,i.last_seen_at,i.resolved_at,i.failure_count,i.owner,i.acknowledged_at,i.acknowledgement_note,i.resolution_note,t.name,i.causes FROM incidents i JOIN targets t ON t.id=i.target_id ORDER BY CASE WHEN i.status='resolved' THEN 1 ELSE 0 END,i.last_seen_at DESC LIMIT 100`)
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +99,10 @@ func (s *Store) ListIncidents(ctx context.Context) ([]store.Incident, error) {
 	out := []store.Incident{}
 	for rows.Next() {
 		var x store.Incident
-		_ = rows.Scan(&x.ID, &x.TargetID, &x.RunID, &x.FailedLayer, &x.AttributedTo, &x.NearestDeployID, &x.DeployDeltaMins, &x.CreatedAt, &x.Status, &x.FirstSeenAt, &x.LastSeenAt, &x.ResolvedAt, &x.FailureCount, &x.Owner, &x.AcknowledgedAt, &x.AcknowledgementNote, &x.ResolutionNote, &x.TargetName)
+		var causes []byte
+		_ = rows.Scan(&x.ID, &x.TargetID, &x.RunID, &x.FailedLayer, &x.AttributedTo, &x.NearestDeployID, &x.DeployDeltaMins, &x.CreatedAt, &x.Status, &x.FirstSeenAt, &x.LastSeenAt, &x.ResolvedAt, &x.FailureCount, &x.Owner, &x.AcknowledgedAt, &x.AcknowledgementNote, &x.ResolutionNote, &x.TargetName, &causes)
+		x.Causes = []incident.Cause{}
+		_ = json.Unmarshal(causes, &x.Causes)
 		out = append(out, x)
 	}
 	return out, nil
