@@ -25,7 +25,7 @@ Meridian turns an API check into an operational explanation. A target is evaluat
 Meridian is intentionally more than a request client and more specific than a generic uptime checker:
 
 - **Layered diagnosis:** a failed run says whether the issue is reachability, credentials, contract, or data.
-- **Deployment attribution:** failures are automatically compared with deployments from the preceding 30 minutes.
+- **Attribution engine:** every incident gets a ranked list of likely causes (a recent deployment, a shared outage across targets, or the target itself), each with a confidence score and a plain-language reason. The rules and weights are deterministic and documented in [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md).
 - **Actionable reliability:** incidents, acknowledgements, SLOs, error budgets, release gates, and alert delivery history connect detection to response.
 - **Self-hosted and private-network ready:** private agents run checks inside a network without exposing internal APIs.
 - **Secure by default:** SSRF protection, encrypted webhook storage, scoped automation tokens, sessions, MFA, and optional OIDC/SSO are built in.
@@ -49,7 +49,7 @@ Meridian was built iteratively with Codex in ChatGPT using GPT-5.6 as a collabor
 - Four-layer API probes: connectivity, authentication, contract, and data assertions
 - Manual and scheduled probes
 - Incident creation, acknowledgement, and resolution
-- Deployment correlation and CI release gates
+- Scored incident attribution (deployments, shared outages) and CI release gates
 - Slack, Microsoft Teams, and SMTP email alerts
 - Alert delivery history, retries, and test-send
 - Reliability analytics, trends, layer-failure breakdowns, SLOs, and error budgets
@@ -151,7 +151,14 @@ Create REST or GraphQL targets, edit their configuration, set an SLO, and choose
 
 ### Incidents
 
-Meridian creates or updates an incident when a probe fails. An incident identifies the failed layer and notes whether a deployment was detected within the prior 30 minutes.
+Meridian creates or updates an incident when a probe fails. An incident identifies the failed layer and lists its **likely causes**, most likely first, each with a confidence (high, medium or low) and the reason. The engine weighs four kinds of evidence:
+
+- how long before the failure each recent deployment went out;
+- whether the target was healthy before that deployment, and whether it passed checks after it;
+- the failed layer;
+- how many other targets are failing at the same time.
+
+Repeat failures re-score the open incident. The scoring, with worked examples, is in [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md).
 
 Use **Acknowledge** to assign ownership and **Resolve** after the underlying issue is fixed.
 
@@ -512,7 +519,7 @@ Scoped automation tokens begin with `meridian_`. Their full value is shown once 
 
 ## CI, tests, and Build Week demo
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pull requests and main-branch pushes. It runs `go vet`, the Go unit tests with the race detector, the unit and integration tests against real PostgreSQL and MongoDB with a coverage report (the job fails below 70% of `internal/`), the dashboard production build, and the Compose image builds. The coverage table appears in the run summary, and the profile is uploaded as the `go-coverage` artifact.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pull requests and main-branch pushes. It runs `go vet`, the Go unit tests with the race detector, the unit and integration tests against real PostgreSQL and MongoDB with a coverage report (the job fails below 70% of `internal/`), the dashboard production build, and the Compose image builds. A separate `e2e` job runs the whole stack end to end (see below). The coverage table appears in the run summary, and the profile is uploaded as the `go-coverage` artifact.
 
 For a concise hackathon demo and architecture overview, see [Build Week submission guide](docs/BUILD_WEEK.md).
 
@@ -536,6 +543,15 @@ docker compose --profile test down
 ```
 
 Each test creates and drops its own database, so the run never touches the stack's data.
+
+Run the end-to-end test of the complete stack: every service is built and started in Docker, together with a mock upstream API on a private network and a real `meridian-agent` probing it. The test then drives three attribution scenarios through the API: a deployment followed by a failure, a failure with no deployment, and an outage across all targets. A Playwright check confirms the dashboard shows the ranked causes. It takes about five minutes and uses its own Compose project, with throwaway volumes:
+
+```bash
+(cd e2e/ui && npm ci && npx playwright install chromium)
+scripts/e2e.sh            # KEEP=1 leaves the stack running afterwards
+```
+
+Screenshots and service logs are written to `e2e-artifacts/`. CI runs the same script in the `e2e` job.
 
 ---
 

@@ -1,6 +1,100 @@
 # Sprint report
 
-Newest task first. Task 1 (the package split) follows Task 2.
+Newest task first: Task 3, then Task 2, then Task 1 (the package split).
+
+# Task 3: Attribution Engine v1
+
+Branch: `claude/great-wright-csi3q9`, from `main` after PR #2 merged (7ad40eb).
+
+## Result
+
+Incidents no longer say only "a deployment happened in the last 30
+minutes". Each incident now carries a **ranked list of likely causes**, each
+with a 0–100 confidence, a level and a plain-language reason. The list is
+re-scored on every repeat failure, stored on the incident, returned by
+`GET /incidents`, and shown in a "Likely causes" panel on each incident
+card. The scoring is fixed rules and weights, fully deterministic, and
+documented with worked examples in `docs/ATTRIBUTION.md`.
+
+The three scenarios the plan asked for, as measured end to end on the real
+stack (`scripts/e2e.sh`):
+
+| Scenario | Top cause | Rest of the list |
+|---|---|---|
+| Deployment, then the API breaks | Deployment v2.4.0 — 100% high | Target 15% low |
+| Data failure, no deployment, nothing else failing | Data assertions failed (this target) — 50% medium | none |
+| All four targets fail at once | Shared outage — 75% high, on every incident | Target 24% low; on checkout, its earlier deployment is listed at 20% low because it passed a check after the release |
+
+## What was done
+
+- **Engine** (`internal/incident/attribution.go`). `Score(Evidence) []Cause`
+  is a pure function. The candidates are each recent deployment, a shared
+  outage, and this target. The weights are recency, layer fit, health
+  before the deployment, runs passed since it, and isolation from other
+  failures. The service converts the old 30-minute lookup into one evidence
+  query and records the ranked causes. A failed run's `verdict` is the top
+  cause in one line.
+- **Evidence query** (`AttributionEvidence` in the PostgreSQL store). Loads
+  up to five deployments from the last 24 hours, with "healthy before" and
+  "passed since" for each, and counts other targets whose latest run in
+  the last 15 minutes failed.
+- **Storage.** Migration `002_attribution.sql` adds `incidents.causes`
+  (JSONB, default `[]`) and an index for the "other targets failing"
+  query. `Migrate` now applies every migration file in order.
+- **API.** `GET /incidents` returns `causes`. Existing fields are unchanged,
+  except that `nearest_deploy_id` now names a deployment only at medium
+  confidence or above (DECISIONS D15).
+- **Dashboard.** A new `LikelyCauses` component shows the top cause and,
+  folded away, the others. Each has a rank, a level badge, a confidence bar
+  and the reason. Incidents recorded before this change keep the old
+  one-line text.
+- **Tests:**
+  - 12 scoring scenarios with exact numbers, plus wording, limits, unavailable
+    history and a determinism/bounds sweep (1,008 combinations).
+  - Service tests: weak deployments are not named, and a failed evidence
+    query still records and alerts the incident.
+  - PostgreSQL tests for the evidence query (healthy before, passed since,
+    lookback, future deployments, running runs, the window), the cause
+    round-trip, and migrating a database created before this change.
+  - API integration asserts the causes and the verdict over HTTP.
+- **End-to-end test of the complete stack** (`scripts/e2e.sh`, also a new
+  `e2e` CI job):
+  - It builds and starts PostgreSQL, MongoDB, the API, the dashboard, a
+    mock upstream API (`e2e/mockapi`) and a real `meridian-agent`.
+  - The mock sits on a private network at 203.0.113.10 that only the agent
+    can reach, the way Meridian monitors private APIs in production.
+  - `go test -tags e2e ./e2e` sends a signed deployment webhook, switches the
+    mock between healthy, broken and bad-data modes, and checks the causes
+    through the API.
+  - A Playwright script (`e2e/ui/incidents.mjs`) then signs in to the
+    dashboard, checks that every scenario's cause is shown, and saves
+    screenshots.
+- Docs: `docs/ATTRIBUTION.md` (new), DECISIONS D15, README (feature text,
+  incidents section, how to run the end-to-end test).
+
+## Checks run
+
+- `go vet ./...`; `go test -race ./...` with and without the test
+  databases: pass. Coverage of `internal/`: 82.4% (was 81.9%).
+- Frontend `npm run build` (type-check and bundle): pass.
+- `scripts/e2e.sh`: pass, with every service built and started by
+  `docker compose up --build`. The three scenarios took about 3 minutes,
+  driven by the agent's 30-second schedule. The dashboard check passed,
+  and I also inspected the screenshots myself; that review led to two
+  wording fixes ("less than a minute before", "3 of the 3 other targets").
+  Locally the run used the sandbox's proxy-CA build override, which is not
+  committed.
+
+## Not done / follow-ups
+
+- Alert webhooks and emails do not include the causes yet.
+- Deployments of *other* targets (shared dependencies) are not considered.
+- The weights are hand-set. Once there is real incident history, measure how
+  often the top cause was right and tune them.
+- Targets probed less often than every 15 minutes do not count towards
+  "failing at the same time".
+
+---
 
 # Task 2: test coverage, integration tests and CI coverage reporting
 
