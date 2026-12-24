@@ -1,0 +1,26 @@
+# End-to-end test additions to docker-compose.yml (see scripts/e2e.sh).
+#
+# mockapi stands in for a customer's private API. It sits on its own
+# network at 203.0.113.10 (TEST-NET-3, reserved for documentation and never
+# routed on the internet), which only the agent joins: the server cannot
+# reach it, exactly as with a real private-network target, and no DNS is
+# needed. The agent is started by the test once its enrolment key exists.
+services:
+  mockapi:
+    build: { context: ., dockerfile: e2e/mockapi/Dockerfile }
+    ports: ["19090:80"]
+    networks:
+      private: { ipv4_address: 203.0.113.10 }
+  agent:
+    build: { context: ., dockerfile: cmd/meridian-agent/Dockerfile }
+    profiles: [agent]
+    depends_on: [api, mockapi]
+    environment:
+      MERIDIAN_URL: http://api:8080
+      MERIDIAN_AGENT_KEY: ${MERIDIAN_AGENT_KEY:-}
+    command: ["-poll-interval", "2s"]
+    networks: [default, private]
+networks:
+  private:
+    ipam:
+      config: [{ subnet: 203.0.113.0/24 }]
