@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -361,19 +362,17 @@ func TestDeploymentsAndIncidents(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 	tg := newTarget(t, s, "api")
-	if _, err := s.RecentDeployment(ctx, tg.ID); err == nil {
-		t.Fatal("no deployment yet")
-	}
-	check(t, s.RecordDeployment(ctx, tg.ID, "v1", "ci", time.Now().Add(-2*time.Hour), "github", "d-old"))
-	if _, err := s.RecentDeployment(ctx, tg.ID); err == nil {
-		t.Fatal("deployments older than 30 minutes do not count")
-	}
 	check(t, s.RecordDeployment(ctx, tg.ID, "v2", "ci", time.Now().Add(-5*time.Minute), "github", "d-new"))
 	check(t, s.RecordDeployment(ctx, tg.ID, "v2-dup", "ci", time.Now(), "github", "d-new")) // repeated delivery ignored
-	dep := must(s.RecentDeployment(ctx, tg.ID))
+	e := must(s.AttributionEvidence(ctx, tg.ID, time.Now()))
+	if len(e.Deployments) != 1 || e.Deployments[0].Version != "v2" {
+		t.Fatalf("a repeated delivery is ignored: %+v", e.Deployments)
+	}
+	dep := e.Deployments[0]
 
 	run := must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
-	a := incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 3, Class: "contract", DeployID: &dep.ID, DeployDeltaMins: 5}
+	causes := incident.Score(incident.Evidence{Layer: 3, At: time.Now(), Deployments: e.Deployments})
+	a := incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 3, Class: "contract", DeployID: &dep.ID, DeployDeltaMins: 5, Causes: causes}
 	if n := must(s.TouchOpenIncident(ctx, a)); n != 0 {
 		t.Fatal("nothing to touch yet")
 	}
@@ -393,6 +392,9 @@ func TestDeploymentsAndIncidents(t *testing.T) {
 	list := must(s.ListIncidents(ctx))
 	if len(list) != 1 || list[0].TargetName != "api" || list[0].FailureCount != 2 || *list[0].NearestDeployID != dep.ID || list[0].Status != "open" {
 		t.Fatalf("ListIncidents: %+v", list)
+	}
+	if !reflect.DeepEqual(list[0].Causes, causes) || list[0].Causes[0].Kind != incident.KindDeployment || *list[0].Causes[0].DeploymentID != dep.ID {
+		t.Fatalf("causes round-trip through the database: %+v", list[0].Causes)
 	}
 	if n := must(s.AcknowledgeIncident(ctx, id, "sam", "looking")); n != 1 {
 		t.Fatal("acknowledge")
@@ -685,5 +687,95 @@ func TestCleanupRetention(t *testing.T) {
 	}
 	if ev := must(s.ListAuditEvents(ctx)); len(ev) != 1 || ev[0].Summary != "kept" {
 		t.Fatalf("old audit events deleted: %+v", ev)
+	}
+}
+
+func TestAttributionEvidence(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	tg := newTarget(t, s, "checkout")
+	at := time.Now().UTC().Truncate(time.Second)
+
+	e := must(s.AttributionEvidence(ctx, tg.ID, at))
+	if len(e.Deployments) != 0 || e.OthersFailing != 0 || e.OthersActive != 0 {
+		t.Fatalf("empty history: %+v", e)
+	}
+
+	// Deployment history: v1 has no run before it; the target passed before
+	// v2 and once between v2 and v3; it failed just before v3; v-old is
+	// outside the lookback and v-future is after the failure.
+	check(t, s.RecordDeployment(ctx, tg.ID, "v-old", "ci", at.Add(-25*time.Hour), "github", "old"))
+	check(t, s.RecordDeployment(ctx, tg.ID, "v1", "", at.Add(-3*time.Hour), "github", "d1"))
+	seedRun(t, s, tg.ID, at.Add(-2*time.Hour), "pass", 1, "pass")
+	check(t, s.RecordDeployment(ctx, tg.ID, "v2", "alice", at.Add(-90*time.Minute), "github", "d2"))
+	seedRun(t, s, tg.ID, at.Add(-80*time.Minute), "pass", 1, "pass")
+	seedRun(t, s, tg.ID, at.Add(-20*time.Minute), "fail", 1, "fail")
+	check(t, s.RecordDeployment(ctx, tg.ID, "v3", "ci", at.Add(-10*time.Minute), "github", "d3"))
+	must(s.StartRun(ctx, tg.ID, "manual", at.Add(-time.Minute))) // still running: ignored
+	check(t, s.RecordDeployment(ctx, tg.ID, "v-future", "ci", at.Add(time.Hour), "github", "future"))
+
+	e = must(s.AttributionEvidence(ctx, tg.ID, at))
+	if len(e.Deployments) != 3 {
+		t.Fatalf("deployments in the lookback, newest first: %+v", e.Deployments)
+	}
+	v3, v2, v1 := e.Deployments[0], e.Deployments[1], e.Deployments[2]
+	if v3.Version != "v3" || v2.Version != "v2" || v1.Version != "v1" || v2.DeployedBy != "alice" || v1.DeployedBy != "" {
+		t.Fatalf("order and fields: %+v", e.Deployments)
+	}
+	if v3.HealthyBefore == nil || *v3.HealthyBefore || v3.PassesSince != 0 {
+		t.Fatalf("v3 followed a failed run: %+v", v3)
+	}
+	if v2.HealthyBefore == nil || !*v2.HealthyBefore || v2.PassesSince != 1 {
+		t.Fatalf("v2 followed a pass and was followed by one: %+v", v2)
+	}
+	if v1.HealthyBefore != nil || v1.PassesSince != 2 {
+		t.Fatalf("v1 had no run before it: %+v", v1)
+	}
+
+	// Other targets: their latest finished run in the window decides.
+	failing := newTarget(t, s, "search")
+	seedRun(t, s, failing.ID, at.Add(-10*time.Minute), "pass", 1, "pass")
+	seedRun(t, s, failing.ID, at.Add(-2*time.Minute), "fail", 1, "fail")
+	recovered := newTarget(t, s, "billing")
+	seedRun(t, s, recovered.ID, at.Add(-8*time.Minute), "fail", 1, "fail")
+	seedRun(t, s, recovered.ID, at.Add(-3*time.Minute), "pass", 1, "pass")
+	stale := newTarget(t, s, "profile")
+	seedRun(t, s, stale.ID, at.Add(-40*time.Minute), "fail", 1, "fail") // outside the window
+	later := newTarget(t, s, "later")
+	seedRun(t, s, later.ID, at.Add(5*time.Minute), "fail", 1, "fail") // after the failure
+
+	e = must(s.AttributionEvidence(ctx, tg.ID, at))
+	if e.OthersFailing != 1 || e.OthersActive != 2 {
+		t.Fatalf("only search is failing now, of search and billing: failing %d active %d", e.OthersFailing, e.OthersActive)
+	}
+	// The target's own runs never count as "others".
+	e = must(s.AttributionEvidence(ctx, failing.ID, at))
+	if e.OthersFailing != 0 || e.OthersActive != 1 {
+		t.Fatalf("from search: checkout's latest finished run (-20m) is outside the window and billing passes: %+v", e)
+	}
+}
+
+func TestMigrationAddsCausesToExistingIncidents(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, testdb.Postgres(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	// A database created before attribution scoring: only the first migration.
+	initial, err := migrations.ReadFile("migrations/001_initial.sql")
+	check(t, err)
+	_, err = s.pg.Exec(ctx, string(initial))
+	check(t, err)
+	tg := newTarget(t, s, "legacy")
+	run := must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
+	_, err = s.pg.Exec(ctx, `INSERT INTO incidents(target_id,run_id,failed_layer,attributed_to) VALUES($1,$2,3,'contract')`, tg.ID, run)
+	check(t, err)
+
+	check(t, s.Migrate(ctx))
+	check(t, s.Migrate(ctx)) // idempotent
+	list := must(s.ListIncidents(ctx))
+	if len(list) != 1 || list[0].Causes == nil || len(list[0].Causes) != 0 {
+		t.Fatalf("an old incident has an empty cause list: %+v", list)
 	}
 }

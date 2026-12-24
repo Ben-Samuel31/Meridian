@@ -19,7 +19,7 @@ func (s *Server) listIncidents(c *gin.Context) {
 	}
 	out := []gin.H{}
 	for _, x := range incidents {
-		out = append(out, gin.H{"id": x.ID, "target_id": x.TargetID, "target_name": x.TargetName, "run_id": x.RunID, "failed_layer": x.FailedLayer, "attributed_to": x.AttributedTo, "nearest_deploy_id": x.NearestDeployID, "deploy_delta_mins": x.DeployDeltaMins, "created_at": x.CreatedAt, "status": x.Status, "first_seen_at": x.FirstSeenAt, "last_seen_at": x.LastSeenAt, "resolved_at": x.ResolvedAt, "failure_count": x.FailureCount, "owner": x.Owner, "acknowledged_at": x.AcknowledgedAt, "acknowledgement_note": x.AcknowledgementNote, "resolution_note": x.ResolutionNote})
+		out = append(out, gin.H{"id": x.ID, "target_id": x.TargetID, "target_name": x.TargetName, "run_id": x.RunID, "failed_layer": x.FailedLayer, "attributed_to": x.AttributedTo, "nearest_deploy_id": x.NearestDeployID, "deploy_delta_mins": x.DeployDeltaMins, "created_at": x.CreatedAt, "status": x.Status, "first_seen_at": x.FirstSeenAt, "last_seen_at": x.LastSeenAt, "resolved_at": x.ResolvedAt, "failure_count": x.FailureCount, "owner": x.Owner, "acknowledged_at": x.AcknowledgedAt, "acknowledgement_note": x.AcknowledgementNote, "resolution_note": x.ResolutionNote, "causes": x.Causes})
 	}
 	c.JSON(200, out)
 }

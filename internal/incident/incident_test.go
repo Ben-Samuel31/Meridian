@@ -3,6 +3,7 @@ package incident
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,19 +11,19 @@ import (
 )
 
 type fakeStore struct {
-	deploy   *Deployment
-	open     map[[2]any]uuid.UUID // (target, layer) -> incident
-	counts   map[uuid.UUID]int
-	created  []Attribution
-	touchErr error
-	resolved []uuid.UUID
+	evidence    Evidence
+	evidenceErr error
+	evidenceAt  time.Time
+	open        map[[2]any]uuid.UUID // (target, layer) -> incident
+	counts      map[uuid.UUID]int
+	created     []Attribution
+	touchErr    error
+	resolved    []uuid.UUID
 }
 
-func (f *fakeStore) RecentDeployment(context.Context, uuid.UUID) (Deployment, error) {
-	if f.deploy == nil {
-		return Deployment{}, errors.New("no rows")
-	}
-	return *f.deploy, nil
+func (f *fakeStore) AttributionEvidence(_ context.Context, _ uuid.UUID, at time.Time) (Evidence, error) {
+	f.evidenceAt = at
+	return f.evidence, f.evidenceErr
 }
 func (f *fakeStore) TouchOpenIncident(_ context.Context, a Attribution) (int64, error) {
 	if f.touchErr != nil {
@@ -65,7 +66,7 @@ func TestFailuresOpenThenGrowOneIncidentPerLayer(t *testing.T) {
 	svc, store, notifier := newFixture()
 	target := uuid.New()
 	first, verdict, err := svc.RecordFailure(context.Background(), target, uuid.New(), 3)
-	if err != nil || verdict != "contract failure; no deployment in the last 30 minutes" {
+	if err != nil || !strings.HasPrefix(verdict, "contract failure. Most likely cause: Response contract broken (medium confidence, 50%).") {
 		t.Fatalf("got %q %v", verdict, err)
 	}
 	second, _, _ := svc.RecordFailure(context.Background(), target, uuid.New(), 3)
@@ -85,15 +86,44 @@ func TestFailureIsAttributedToARecentDeployment(t *testing.T) {
 	svc, store, _ := newFixture()
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	svc.now = func() time.Time { return now }
-	deploy := Deployment{ID: uuid.New(), DeployedAt: now.Add(-7*time.Minute - 30*time.Second)}
-	store.deploy = &deploy
+	healthy := true
+	deploy := DeploymentEvidence{ID: uuid.New(), Version: "v7", DeployedBy: "ci", DeployedAt: now.Add(-7*time.Minute - 30*time.Second), HealthyBefore: &healthy}
+	store.evidence = Evidence{Deployments: []DeploymentEvidence{deploy}}
 	_, verdict, err := svc.RecordFailure(context.Background(), uuid.New(), uuid.New(), 2)
-	want := "auth failure correlated with deployment " + deploy.ID.String() + " (7 minutes ago)"
-	if err != nil || verdict != want {
-		t.Fatalf("verdict %q, want %q (%v)", verdict, want, err)
+	if err != nil || !strings.HasPrefix(verdict, "auth failure. Most likely cause: Deployment v7 (high confidence, 80%).") {
+		t.Fatalf("verdict %q (%v)", verdict, err)
 	}
-	if a := store.created[0]; a.Class != "auth" || *a.DeployID != deploy.ID || a.DeployDeltaMins != 7 {
+	if !store.evidenceAt.Equal(now) {
+		t.Fatalf("evidence is loaded for the failure time, got %v", store.evidenceAt)
+	}
+	a := store.created[0]
+	if a.Class != "auth" || a.DeployID == nil || *a.DeployID != deploy.ID || a.DeployDeltaMins != 7 || len(a.Causes) != 2 || a.Causes[0].Kind != KindDeployment {
 		t.Fatalf("attribution %+v", a)
+	}
+}
+
+func TestWeakDeploymentIsNotRecordedAsTheNearestDeployment(t *testing.T) {
+	svc, store, _ := newFixture()
+	now := time.Now()
+	svc.now = func() time.Time { return now }
+	// Ten hours earlier, and the target passed checks since: low confidence.
+	store.evidence = Evidence{Deployments: []DeploymentEvidence{{ID: uuid.New(), Version: "v1", DeployedAt: now.Add(-10 * time.Hour), PassesSince: 5}}}
+	_, _, _ = svc.RecordFailure(context.Background(), uuid.New(), uuid.New(), 3)
+	a := store.created[0]
+	if a.DeployID != nil || a.DeployDeltaMins != 0 || a.Causes[0].Kind != KindTarget {
+		t.Fatalf("a low-confidence deployment must not be named as the cause: %+v", a)
+	}
+}
+
+func TestMissingHistoryStillRecordsTheIncident(t *testing.T) {
+	svc, store, notifier := newFixture()
+	store.evidenceErr = errors.New("db timeout")
+	id, verdict, err := svc.RecordFailure(context.Background(), uuid.New(), uuid.New(), 1)
+	if err != nil || id == uuid.Nil || len(notifier.dispatched) != 1 {
+		t.Fatalf("the incident must still be recorded and alerted: %v %v", id, err)
+	}
+	if c := store.created[0].Causes; len(c) != 1 || c[0].Level != "low" || !strings.Contains(c[0].Reason, "could not load") || !strings.Contains(verdict, "Target unreachable") {
+		t.Fatalf("causes %+v, verdict %q", c, verdict)
 	}
 }
 
