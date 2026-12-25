@@ -30,6 +30,9 @@ type fakeStore struct {
 	assigned map[uuid.UUID]uuid.UUID // target -> agent
 	touched  int
 	deploys  []string // target/version/source/delivery of recorded deployments
+
+	targetErr   error
+	assignments int // AssignAgent calls
 }
 
 func newFakeStore() *fakeStore {
@@ -64,6 +67,9 @@ func (f *fakeStore) TouchAgent(context.Context, uuid.UUID) { f.touched++ }
 
 // Target also answers for targets known only through an assignment.
 func (f *fakeStore) Target(_ context.Context, id uuid.UUID) (probe.Target, error) {
+	if f.targetErr != nil {
+		return probe.Target{}, f.targetErr
+	}
 	if t, ok := f.targets[id]; ok {
 		return t, nil
 	}
@@ -87,6 +93,7 @@ func (f *fakeStore) AgentTargets(_ context.Context, agentID uuid.UUID) ([]probe.
 	return out, nil
 }
 func (f *fakeStore) AssignAgent(_ context.Context, id uuid.UUID, _ *uuid.UUID) (int, error) {
+	f.assignments++
 	return f.targets[id].ScheduleIntervalSeconds, nil
 }
 func (f *fakeStore) SetSchedule(_ context.Context, id uuid.UUID, seconds int) (probe.Target, *uuid.UUID, error) {
@@ -532,5 +539,25 @@ func TestWorkflowRefusesCentralWatchTarget(t *testing.T) {
 	}
 	if code, body := h.do("POST", "/workflows/"+uuid.NewString()+"/run", admin, ""); code != 409 || body["error"] != probe.ErrAgentOnly.Error() {
 		t.Fatalf("run: %d %v", code, body)
+	}
+}
+
+func TestFailedTargetLoadLeavesTheAssignment(t *testing.T) {
+	h := newHarness(t)
+	id := uuid.New()
+	h.db.targets[id] = probe.Target{ID: id, Type: "rest", ScheduleIntervalSeconds: 60}
+	h.db.targetErr = errors.New("connection reset")
+	code, _ := h.do("PUT", "/targets/"+id.String()+"/agent", h.session("admin"), `{"agent_id":""}`)
+	if code != 404 || h.db.assignments != 0 || len(h.sched.calls) != 0 {
+		t.Fatalf("code %d, assignments %d, scheduler %v", code, h.db.assignments, h.sched.calls)
+	}
+}
+
+func TestCreateWorkflowReportsAFailedTargetLoad(t *testing.T) {
+	h := newHarness(t)
+	h.db.targetErr = errors.New("connection reset")
+	code, _ := h.do("POST", "/workflows", h.session("admin"), `{"target_id":"`+uuid.NewString()+`","name":"w","steps":[{"path":"/x"}]}`)
+	if code != 500 {
+		t.Fatalf("code %d", code)
 	}
 }

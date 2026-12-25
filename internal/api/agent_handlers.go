@@ -87,14 +87,18 @@ func (s *Server) assignAgent(c *gin.Context) {
 		}
 		agentID = &parsed
 	}
+	// Read the type first: failing after the write would leave it unscheduled.
+	t, err := s.target(c, targetID)
+	if err != nil {
+		c.JSON(404, gin.H{"error": "target not found"})
+		return
+	}
 	interval, err := s.db.AssignAgent(c, targetID, agentID)
 	if err != nil {
 		c.JSON(404, gin.H{"error": "target not found"})
 		return
 	}
-	if agentID != nil {
-		s.scheduler.Pause(targetID)
-	} else if t, err := s.target(c, targetID); err == nil && t.Type != probe.TypeCentralWatch {
+	if agentID == nil && t.Type != probe.TypeCentralWatch {
 		s.scheduler.Upsert(targetID, time.Duration(interval)*time.Second)
 	} else {
 		s.scheduler.Pause(targetID)

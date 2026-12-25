@@ -530,9 +530,9 @@ func TestSameRunIsCountedOnce(t *testing.T) {
 func TestScheduledTargetsSkipCentralWatch(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	// The type constraint survives the migrations running again.
-	check(t, s.Migrate(ctx))
 	cw := must(s.CreateTarget(ctx, "Checkout", "", probe.TypeCentralWatch))
+	// A restart re-runs every migration with this row stored.
+	check(t, s.Migrate(ctx))
 	if _, _, err := s.SetSchedule(ctx, cw.ID, 60); err != nil {
 		t.Fatal(err)
 	}

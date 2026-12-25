@@ -56,8 +56,12 @@ func (s *Server) createWorkflow(c *gin.Context) {
 			return
 		}
 	}
-	// A missing target is left to CreateWorkflow's foreign key.
-	if t, err := s.target(c, tid); err == nil && t.Type == probe.TypeCentralWatch {
+	t, err := s.target(c, tid)
+	if err != nil {
+		c.JSON(500, gin.H{"error": "could not save workflow"})
+		return
+	}
+	if t.Type == probe.TypeCentralWatch {
 		c.JSON(400, gin.H{"error": "workflows cannot run against a CentralWatch target"})
 		return
 	}
