@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/meridian-observability/meridian/internal/probe"
 	"github.com/meridian-observability/meridian/internal/scheduler"
@@ -170,14 +171,72 @@ func (s *Store) InsertCompletedRun(ctx context.Context, targetID uuid.UUID, trig
 	return id, err
 }
 
+// InsertScenarioRun implements probe.RunStore. The run, its steps and its layer
+// results are saved in one transaction.
+func (s *Store) InsertScenarioRun(ctx context.Context, in probe.ScenarioRun, results []probe.LayerResult) (id uuid.UUID, created bool, err error) {
+	var steps any
+	if len(in.Steps) > 0 {
+		b, err := json.Marshal(in.Steps)
+		if err != nil {
+			return uuid.Nil, false, err
+		}
+		steps = string(b)
+	}
+	tx, err := s.pg.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, false, err
+	}
+	defer tx.Rollback(ctx)
+	err = tx.QueryRow(ctx, `
+INSERT INTO probe_runs(target_id,triggered_by,started_at,finished_at,overall_status,client_run_id,steps,error_reason)
+VALUES($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''))
+ON CONFLICT (target_id, client_run_id) WHERE client_run_id IS NOT NULL DO NOTHING
+RETURNING id`, in.TargetID, "agent:"+in.AgentID.String(), in.StartedAt, in.FinishedAt, in.Outcome, in.ClientRunID, steps, in.ErrorReason).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) { // already stored: the first content wins
+		err = tx.QueryRow(ctx, `SELECT id FROM probe_runs WHERE target_id=$1 AND client_run_id=$2`, in.TargetID, in.ClientRunID).Scan(&id)
+		return id, false, err
+	}
+	if err != nil {
+		return uuid.Nil, false, err
+	}
+	for _, r := range results {
+		if err = saveResult(ctx, tx, id, r); err != nil {
+			return uuid.Nil, false, err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return uuid.Nil, false, err
+	}
+	return id, true, nil
+}
+
+// HasNewerRun implements probe.RunStore.
+func (s *Store) HasNewerRun(ctx context.Context, runID uuid.UUID) (bool, error) {
+	var newer bool
+	err := s.pg.QueryRow(ctx, `
+SELECT EXISTS (
+  SELECT 1 FROM probe_runs r JOIN probe_runs n ON n.target_id=r.target_id AND n.id<>r.id
+   WHERE r.id=$1 AND n.overall_status IN ('pass','fail') AND n.finished_at >= r.finished_at)`, runID).Scan(&newer)
+	return newer, err
+}
+
 // SaveResult records one layer result of a run.
 func (s *Store) SaveResult(ctx context.Context, runID uuid.UUID, r probe.LayerResult) error {
+	return saveResult(ctx, s.pg, runID, r)
+}
+
+// execer is a connection pool or a transaction.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+func saveResult(ctx context.Context, db execer, runID uuid.UUID, r probe.LayerResult) error {
 	var diagnostics any
 	if r.Diagnostics != nil {
 		b, _ := json.Marshal(r.Diagnostics)
 		diagnostics = string(b)
 	}
-	_, err := s.pg.Exec(ctx, `INSERT INTO probe_results(run_id,layer,status,latency_ms,error_msg,checked_at,diagnostics) VALUES($1,$2,$3,$4,$5,$6,$7)`, runID, r.Layer, r.Status, r.LatencyMS, r.ErrorMessage, r.CheckedAt, diagnostics)
+	_, err := db.Exec(ctx, `INSERT INTO probe_results(run_id,layer,status,latency_ms,error_msg,checked_at,diagnostics) VALUES($1,$2,$3,$4,$5,$6,$7)`, runID, r.Layer, r.Status, r.LatencyMS, r.ErrorMessage, r.CheckedAt, diagnostics)
 	return err
 }
 
@@ -187,9 +246,9 @@ func (s *Store) FinishRun(ctx context.Context, runID uuid.UUID, finishedAt time.
 	return err
 }
 
-// ListRuns returns a target's 50 most recent runs, without layer results.
+// ListRuns returns a target's 50 most recent runs, without layer results or steps.
 func (s *Store) ListRuns(ctx context.Context, targetID uuid.UUID) ([]probe.Run, error) {
-	rows, err := s.pg.Query(ctx, `SELECT id,target_id,overall_status,started_at,finished_at FROM probe_runs WHERE target_id=$1 ORDER BY started_at DESC LIMIT 50`, targetID)
+	rows, err := s.pg.Query(ctx, `SELECT id,target_id,overall_status,started_at,finished_at,COALESCE(error_reason,'') FROM probe_runs WHERE target_id=$1 ORDER BY started_at DESC LIMIT 50`, targetID)
 	if err != nil {
 		return nil, err
 	}
@@ -197,18 +256,24 @@ func (s *Store) ListRuns(ctx context.Context, targetID uuid.UUID) ([]probe.Run, 
 	out := []probe.Run{}
 	for rows.Next() {
 		var r probe.Run
-		_ = rows.Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, &r.FinishedAt)
+		_ = rows.Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, &r.FinishedAt, &r.ErrorReason)
 		out = append(out, r)
 	}
 	return out, nil
 }
 
-// Run returns a run with its layer results in layer order.
+// Run returns a run with its steps and its layer results in layer order.
 func (s *Store) Run(ctx context.Context, id uuid.UUID) (probe.Run, error) {
 	var r probe.Run
-	err := s.pg.QueryRow(ctx, `SELECT id,target_id,overall_status,started_at,finished_at FROM probe_runs WHERE id=$1`, id).Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, &r.FinishedAt)
+	var steps []byte
+	err := s.pg.QueryRow(ctx, `SELECT id,target_id,overall_status,started_at,finished_at,steps,COALESCE(error_reason,'') FROM probe_runs WHERE id=$1`, id).Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, &r.FinishedAt, &steps, &r.ErrorReason)
 	if err != nil {
 		return r, err
+	}
+	if steps != nil {
+		if err := json.Unmarshal(steps, &r.Steps); err != nil {
+			return r, err
+		}
 	}
 	rows, err := s.pg.Query(ctx, `SELECT layer,status,latency_ms,COALESCE(error_msg,''),checked_at,COALESCE(diagnostics,'{}'::jsonb) FROM probe_results WHERE run_id=$1 ORDER BY layer`, id)
 	if err != nil {

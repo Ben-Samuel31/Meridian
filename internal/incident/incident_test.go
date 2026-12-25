@@ -20,6 +20,7 @@ type fakeStore struct {
 	created     []Attribution
 	upsertErr   error
 	resolved    []uuid.UUID
+	resolveErr  error
 }
 
 func (f *fakeStore) AttributionEvidence(_ context.Context, _ uuid.UUID, at time.Time) (Evidence, error) {
@@ -43,8 +44,9 @@ func (f *fakeStore) UpsertIncident(_ context.Context, a Attribution) (uuid.UUID,
 	f.runs[a.RunID] = id
 	return id, f.counts[id], true, nil
 }
-func (f *fakeStore) ResolveOpenIncidents(_ context.Context, target uuid.UUID, _ time.Time) {
+func (f *fakeStore) ResolveOpenIncidents(_ context.Context, target uuid.UUID, _ time.Time) error {
 	f.resolved = append(f.resolved, target)
+	return f.resolveErr
 }
 
 type dispatch struct {
@@ -143,9 +145,12 @@ func TestStoreErrorsSuppressAlerts(t *testing.T) {
 func TestRecoveryResolvesTarget(t *testing.T) {
 	svc, store, _ := newFixture()
 	target := uuid.New()
-	svc.RecordRecovery(context.Background(), target, time.Now())
-	if len(store.resolved) != 1 || store.resolved[0] != target {
-		t.Fatalf("resolved %v", store.resolved)
+	if err := svc.RecordRecovery(context.Background(), target, time.Now()); err != nil || len(store.resolved) != 1 || store.resolved[0] != target {
+		t.Fatalf("resolved %v, err %v", store.resolved, err)
+	}
+	store.resolveErr = errors.New("connection reset")
+	if err := svc.RecordRecovery(context.Background(), target, time.Now()); err != store.resolveErr {
+		t.Fatalf("a failed recovery must be reported: %v", err)
 	}
 }
 

@@ -407,7 +407,7 @@ func TestDeploymentsAndIncidents(t *testing.T) {
 
 	run = must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
 	second := newIncident(t, s, incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 1, Class: "network"})
-	s.ResolveOpenIncidents(ctx, tg.ID, time.Now())
+	check(t, s.ResolveOpenIncidents(ctx, tg.ID, time.Now()))
 	for _, i := range must(s.ListIncidents(ctx)) {
 		if i.Status != "resolved" {
 			t.Fatalf("ResolveOpenIncidents should resolve %v: %+v", second, i)
@@ -973,5 +973,203 @@ func TestMigrationAddsCausesToExistingIncidents(t *testing.T) {
 	list := must(s.ListIncidents(ctx))
 	if len(list) != 1 || list[0].Causes == nil || len(list[0].Causes) != 0 {
 		t.Fatalf("an old incident has an empty cause list: %+v", list)
+	}
+}
+
+func scenarioTarget(t *testing.T, s *Store, name string) uuid.UUID {
+	t.Helper()
+	return must(s.CreateTarget(context.Background(), name, "", probe.TypeCentralWatch)).ID
+}
+
+// scenarioRun returns a two-step run of target; error runs carry a reason only.
+func scenarioRun(target uuid.UUID, outcome string, finished time.Time) probe.ScenarioRun {
+	run := probe.ScenarioRun{ClientRunID: uuid.New(), AgentID: uuid.New(), TargetID: target, StartedAt: finished.Add(-2 * time.Second), FinishedAt: finished, Outcome: outcome}
+	if outcome == probe.StatusError {
+		run.ErrorReason = "secret is missing"
+		return run
+	}
+	run.Steps = []probe.ScenarioStep{
+		{Name: "Log in", Setup: true, Status: "pass", DurationMS: 30, HTTPStatus: 200, Checks: []probe.ScenarioCheck{{Kind: "status", Passed: true}}},
+		{Name: "Pay \"now\"", Status: outcome, DurationMS: 12, HTTPStatus: 500, Message: "server error", Checks: []probe.ScenarioCheck{{Kind: "status", Passed: outcome == "pass", Message: "expected 201"}}},
+	}
+	return run
+}
+
+func insertScenario(t *testing.T, s *Store, run probe.ScenarioRun, wantCreated bool) uuid.UUID {
+	t.Helper()
+	var results []probe.LayerResult
+	if run.Outcome != probe.StatusError {
+		results = probe.ScenarioLayers(run.Steps, run.FinishedAt)
+	}
+	id, created, err := s.InsertScenarioRun(context.Background(), run, results)
+	if err != nil || created != wantCreated {
+		t.Fatalf("InsertScenarioRun: created=%v err=%v, want created=%v", created, err, wantCreated)
+	}
+	return id
+}
+
+func TestScenarioRunsAreStoredOncePerTarget(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	target, other := scenarioTarget(t, s, "Checkout"), scenarioTarget(t, s, "Refund")
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	run := scenarioRun(target, "fail", now)
+	id := insertScenario(t, s, run, true)
+	got := must(s.Run(ctx, id))
+	if got.OverallStatus != "fail" || !got.FinishedAt.Equal(now) || got.FinishedAt.Sub(got.StartedAt) != 2*time.Second || got.ErrorReason != "" || !reflect.DeepEqual(got.Steps, run.Steps) {
+		t.Fatalf("stored run: %+v", got)
+	}
+	if len(got.Results) != 4 || got.Results[2].Status != "fail" || got.Results[2].LatencyMS != 42 || got.Results[3].Status != "skip" {
+		t.Fatalf("layer results: %+v", got.Results)
+	}
+
+	// A resend changes nothing, even with other content, and a restart
+	// re-runs the migrations with these rows stored.
+	check(t, s.Migrate(ctx))
+	changed := scenarioRun(target, "pass", now.Add(time.Hour))
+	changed.ClientRunID = run.ClientRunID
+	if again := insertScenario(t, s, changed, false); again != id {
+		t.Fatalf("resend: %v, want %v", again, id)
+	}
+	if after := must(s.Run(ctx, id)); !reflect.DeepEqual(after, got) {
+		t.Fatalf("a resend changed the run: %+v", after)
+	}
+
+	// The same client run ID on another target is another run.
+	run.TargetID = other
+	if elsewhere := insertScenario(t, s, run, true); elsewhere == id {
+		t.Fatal("runs of two targets share an ID")
+	}
+
+	errorID := insertScenario(t, s, scenarioRun(target, probe.StatusError, now), true)
+	if got := must(s.Run(ctx, errorID)); got.OverallStatus != "error" || got.ErrorReason != "secret is missing" || got.Results != nil || got.Steps != nil {
+		t.Fatalf("error run: %+v", got)
+	}
+	if runs := must(s.ListRuns(ctx, target)); len(runs) != 2 || runs[0].ErrorReason+runs[1].ErrorReason != "secret is missing" {
+		t.Fatalf("ListRuns: %+v", runs)
+	}
+}
+
+func TestInsertScenarioRunIsAllOrNothing(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	target := scenarioTarget(t, s, "Checkout")
+	run := scenarioRun(target, "fail", time.Now().UTC())
+	bad := []probe.LayerResult{{Layer: 1, Status: "pass", CheckedAt: run.FinishedAt}, {Layer: 9, Status: "fail", CheckedAt: run.FinishedAt}}
+	if _, _, err := s.InsertScenarioRun(ctx, run, bad); err == nil {
+		t.Fatal("layer 9 must be rejected")
+	}
+	if runs := must(s.ListRuns(ctx, target)); len(runs) != 0 {
+		t.Fatalf("half a run was stored: %+v", runs)
+	}
+	insertScenario(t, s, run, true)
+}
+
+func TestConcurrentResendsStoreOneRun(t *testing.T) {
+	s := openTestStore(t)
+	run := scenarioRun(scenarioTarget(t, s, "Checkout"), "fail", time.Now().UTC())
+	results := probe.ScenarioLayers(run.Steps, run.FinishedAt)
+	var wg sync.WaitGroup
+	var createdTimes atomic.Int32
+	var ids sync.Map
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, created, err := s.InsertScenarioRun(context.Background(), run, results)
+			if err != nil {
+				t.Error(err)
+			}
+			if created {
+				createdTimes.Add(1)
+			}
+			ids.Store(id, true)
+		}()
+	}
+	wg.Wait()
+	distinct := 0
+	ids.Range(func(any, any) bool { distinct++; return true })
+	if createdTimes.Load() != 1 || distinct != 1 {
+		t.Fatalf("created %d times with %d IDs", createdTimes.Load(), distinct)
+	}
+}
+
+func TestHasNewerRun(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for i, tc := range []struct {
+		name string
+		add  func(target uuid.UUID)
+		want bool
+	}{
+		{"alone", func(uuid.UUID) {}, false},
+		{"older run", func(id uuid.UUID) { insertScenario(t, s, scenarioRun(id, "pass", now.Add(-time.Microsecond)), true) }, false},
+		{"newer pass", func(id uuid.UUID) { insertScenario(t, s, scenarioRun(id, "pass", now.Add(time.Microsecond)), true) }, true},
+		{"newer fail", func(id uuid.UUID) { insertScenario(t, s, scenarioRun(id, "fail", now.Add(time.Second)), true) }, true},
+		// A tie counts as newer: repeating the step could count a failure twice.
+		{"same finish time", func(id uuid.UUID) { insertScenario(t, s, scenarioRun(id, "fail", now), true) }, true},
+		{"newer error", func(id uuid.UUID) { insertScenario(t, s, scenarioRun(id, "error", now.Add(time.Second)), true) }, false},
+		{"running", func(id uuid.UUID) { must(s.StartRun(ctx, id, "manual", now.Add(time.Second))) }, false},
+		{"other target", func(uuid.UUID) {
+			insertScenario(t, s, scenarioRun(scenarioTarget(t, s, "Other"), "fail", now.Add(time.Second)), true)
+		}, false},
+	} {
+		target := scenarioTarget(t, s, "target "+string(rune('a'+i)))
+		id := insertScenario(t, s, scenarioRun(target, "fail", now), true)
+		tc.add(target)
+		if got := must(s.HasNewerRun(ctx, id)); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestErrorRunsDoNotAffectUptime(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	target := scenarioTarget(t, s, "Checkout")
+	now := time.Now().UTC()
+	insertScenario(t, s, scenarioRun(target, "pass", now.Add(-20*time.Minute)), true)
+	insertScenario(t, s, scenarioRun(target, "fail", now.Add(-10*time.Minute)), true)
+	check(t, s.UpsertSLO(ctx, target, 99.5, 24))
+
+	type counts struct {
+		stats         []store.TargetWindowStats
+		slos          []store.SLOWindow
+		total, passed int
+		trends, one   []store.TrendPoint
+		layers        map[int]int
+		evidence      incident.Evidence
+	}
+	other := scenarioTarget(t, s, "Refund")
+	read := func() counts {
+		c := counts{
+			stats: must(s.WindowStats(ctx, 24)), slos: s.SLOWindows(ctx),
+			trends: must(s.Trends(ctx, "hour", 24, "")), one: must(s.Trends(ctx, "hour", 24, target.String())),
+			layers: must(s.LayerFailures(ctx, 24, "")), evidence: must(s.AttributionEvidence(ctx, other, now)),
+		}
+		c.total, c.passed = s.RunCounts(ctx, target, 24)
+		return c
+	}
+	before := read()
+	if before.total != 2 || before.passed != 1 || len(before.slos) != 1 || before.slos[0].Total != 2 || sumTotals(before.one) != 2 || before.evidence.OthersFailing != 1 {
+		t.Fatalf("before: %+v", before)
+	}
+	// Three hours ago holds error runs only: that must not become a bucket.
+	for _, ago := range []time.Duration{3 * time.Hour, 15 * time.Minute, time.Minute} {
+		insertScenario(t, s, scenarioRun(target, probe.StatusError, now.Add(-ago)), true)
+	}
+	if after := read(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("error runs changed the counts:\nbefore %+v\nafter  %+v", before, after)
+	}
+	passed, failed := 0, 0
+	for _, hour := range s.HourlyCounts(ctx, now, 24)[target] {
+		passed, failed = passed+hour[0], failed+hour[1]
+	}
+	if passed != 1 || failed != 1 {
+		t.Fatalf("HourlyCounts: %d passed, %d failed", passed, failed)
+	}
+	if got := s.LatestRuns(ctx)[target]; got.Status != probe.StatusError {
+		t.Fatalf("LatestRuns: %+v", got)
 	}
 }

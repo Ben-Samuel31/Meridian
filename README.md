@@ -401,7 +401,38 @@ A **CentralWatch scenario** target is a check that only a CentralWatch agent on 
 2. Assign the target to an agent in **Administration → Agents**.
 3. Set a recurring interval.
 
-An agent receives these targets only when it asks for them with `GET /agent/v1/assignments?types=centralwatch`; `meridian-agent` never receives them. Meridian does not yet accept scenario results, so these targets show no runs. A stopped CentralWatch agent raises no alert.
+An agent receives these targets only when it asks for them with `GET /agent/v1/assignments?types=centralwatch`; `meridian-agent` never receives them. A stopped CentralWatch agent raises no alert.
+
+The agent reports each run to `POST /agent/v1/scenario-runs` with its key in `X-Meridian-Agent-Key`:
+
+```json
+{
+  "run_id": "6f0c1c52-6a53-4a8e-9b0f-0d5f3a1f7c11",
+  "target_id": "TARGET_UUID",
+  "started_at": "2026-07-21T10:00:00Z",
+  "finished_at": "2026-07-21T10:00:01Z",
+  "outcome": "fail",
+  "steps": [
+    {
+      "name": "Create order",
+      "setup": false,
+      "status": "fail",
+      "duration_ms": 120,
+      "http_status": 500,
+      "transport_failed": false,
+      "message": "expected 201, got 500",
+      "checks": [{ "kind": "status", "passed": false, "message": "expected 201" }]
+    }
+  ]
+}
+```
+
+- `outcome` is `pass`, `fail`, or `error` when the agent could not run the scenario. An `error` needs an `error_reason`. It opens and resolves no incident and does not count towards uptime, SLOs or trends.
+- The first delivery returns `201` and the run's `id`. Resending the same `run_id` for the same target returns `200` with the same `id`; the content stored first is kept.
+- `400` means the run is invalid or the target is not a CentralWatch target, `401` a bad key, `403` a target that is not assigned to this agent, and `413` a body over 1 MB. Sending the same run again will not help. After a `500`, resend the same run.
+- Limits: 1 MB (1,048,576 bytes) per request, 200 steps, and 1,000 characters for each message and `error_reason`.
+
+Meridian works out the failed layer from the steps; see [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md#failed-layer-of-a-centralwatch-scenario). The run view lists every step.
 
 ---
 
@@ -522,6 +553,7 @@ The dashboard is the recommended way to operate Meridian. The main API groups ar
 | Schedules and SLOs | `PUT /targets/:id/schedule`, `POST /targets/:id/pause`, `GET/PUT /targets/:id/slo` |
 | Runs and incidents | `GET /targets/:id/runs`, `GET /runs/:id`, `GET /incidents` |
 | Deployments and gates | `POST /webhooks/deployments`, `POST /targets/:id/gate` |
+| Agents | `GET /agent/v1/assignments`, `POST /agent/v1/runs`, `POST /agent/v1/scenario-runs` |
 | Administration | Users, audit events, API tokens, agents, alert rules, and operations status |
 | Health | `GET /healthz`, `GET /readyz`, `GET /metrics` |
 

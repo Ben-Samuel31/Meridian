@@ -91,8 +91,9 @@ func causesJSON(causes []incident.Cause) []byte {
 }
 
 // ResolveOpenIncidents implements incident.Store.
-func (s *Store) ResolveOpenIncidents(ctx context.Context, targetID uuid.UUID, at time.Time) {
-	_, _ = s.pg.Exec(ctx, `UPDATE incidents SET status='resolved',resolved_at=$1,last_seen_at=$1 WHERE target_id=$2 AND status IN ('open','acknowledged')`, at, targetID)
+func (s *Store) ResolveOpenIncidents(ctx context.Context, targetID uuid.UUID, at time.Time) error {
+	_, err := s.pg.Exec(ctx, `UPDATE incidents SET status='resolved',resolved_at=$1,last_seen_at=$1 WHERE target_id=$2 AND status IN ('open','acknowledged')`, at, targetID)
+	return err
 }
 
 // ListIncidents returns up to 100 incidents, unresolved first, most recently seen first.

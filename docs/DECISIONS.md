@@ -328,3 +328,31 @@ Task 3 replaces the fixed "deployment in the last 30 minutes" rule with
   agent is revoked, so the dashboard can say that nothing is monitoring.
 - **Downgrading.** An older server would try to probe these targets. Delete
   them before going back.
+
+## D18. Agents report scenario steps, and Meridian assigns the layer
+
+- **A separate endpoint, `POST /agent/v1/scenario-runs`.** `/agent/v1/runs` and
+  its payload are unchanged. The layer rules (`docs/ATTRIBUTION.md`) live in
+  Meridian, so they can improve without updating agents. A run is still stored
+  as four layer results, with its steps beside them (migration 005).
+- **`run_id` is unique per target.** A resend returns the stored run, and the
+  content stored first wins, also for the incident step.
+- **A failed incident step returns 500.** The run is already stored then, so the
+  resend repeats only the incident step. `RecordRecovery` now returns its error
+  for this reason. Scenario runs of one target are handled one at a time within
+  a server process.
+- **A late resend changes no incident.** The step is skipped when another pass
+  or fail run of the target finished at the same time or later. A tie counts as
+  newer because an incident keeps only its latest run (D16): repeating the step
+  could count and alert one failure twice. A first delivery always updates
+  incidents, so an agent whose clock is behind cannot hide an outage.
+- **Clock correction.** A finish time more than one minute ahead of the server
+  becomes the server's time, and the run keeps its duration.
+- **`error` is a third run status.** Uptime, SLO, trend and attribution queries
+  skip it. As a target's latest run it is reported as `error`, and the dashboard
+  shows the target as neither healthy nor failing.
+- **What is kept.** Unknown fields are ignored and never stored. NUL characters
+  are removed, because PostgreSQL cannot store them and refusing the run would
+  hide a failure.
+- **Downgrading.** An older server counts `error` runs as runs that did not
+  pass. Delete these targets before going back, as in D17.

@@ -426,6 +426,68 @@ func TestAPIIntegration(t *testing.T) {
 	api.call("POST", "/agent/v1/heartbeat", "", nil, 401, "X-Meridian-Agent-Key", "nope")
 	api.call("POST", "/agent/v1/heartbeat", "", nil, 401, "X-Meridian-Agent-Key", "meridian_agent_unknown")
 	api.call("POST", "/agent/v1/heartbeat", "", nil, 200, "X-Meridian-Agent-Key", key)
+
+	// Scenario results from a CentralWatch agent: pass, deploy, fail, resend.
+	cwID = str(obj(api.call("POST", "/targets", admin, map[string]any{"name": "Checkout", "type": "centralwatch", "centralwatch": cwNames}, 201))["id"])
+	api.call("PUT", "/targets/"+cwID+"/agent", admin, map[string]string{"agent_id": str(agent["id"])}, 200)
+	scenarioRun := func(outcome string) map[string]any {
+		now := time.Now().UTC()
+		run := map[string]any{"run_id": uuid.NewString(), "target_id": cwID, "started_at": now.Add(-50 * time.Millisecond), "finished_at": now, "outcome": outcome}
+		if outcome == "error" {
+			run["error_reason"] = "secret is missing"
+			return run
+		}
+		run["steps"] = []any{
+			map[string]any{"name": "Log in", "setup": true, "status": "pass", "duration_ms": 20, "http_status": 200, "transport_failed": false, "checks": []any{map[string]any{"kind": "status", "passed": true}}},
+			map[string]any{"name": "Create order", "status": outcome, "duration_ms": 30, "http_status": 500, "transport_failed": false, "checks": []any{map[string]any{"kind": "status", "passed": outcome == "pass", "message": "expected 201"}}},
+		}
+		return run
+	}
+	report := func(run map[string]any, want int) string {
+		t.Helper()
+		return str(obj(api.call("POST", "/agent/v1/scenario-runs", "", run, want, "X-Meridian-Agent-Key", key))["id"])
+	}
+	cwIncident := func() map[string]any {
+		t.Helper()
+		var found []any
+		for _, i := range list(api.call("GET", "/incidents", admin, nil, 200)) {
+			if obj(i)["target_id"] == cwID {
+				found = append(found, i)
+			}
+		}
+		if len(found) != 1 {
+			t.Fatalf("want one incident for the scenario: %v", found)
+		}
+		return obj(found[0])
+	}
+	scenarioPass := scenarioRun("pass")
+	report(scenarioPass, 201)
+	cwDeploy, _ := json.Marshal(map[string]string{"target_id": cwID, "version": "v7", "deployed_by": "ci", "delivery_id": "d-cw"})
+	api.call("POST", "/webhooks/deployments", "", string(cwDeploy), 202, "X-Meridian-Signature", deploy(cwDeploy, cfg.WebhookSecret))
+	time.Sleep(100 * time.Millisecond) // the failed run starts after the deployment
+	scenarioFail := scenarioRun("fail")
+	failedID := report(scenarioFail, 201)
+	if again := report(scenarioFail, 200); again != failedID {
+		t.Fatalf("resend: %s, want %s", again, failedID)
+	}
+	report(scenarioPass, 200) // a late resend must not resolve the incident
+	report(scenarioRun("error"), 201)
+	got := cwIncident()
+	cause := obj(list(got["causes"])[0])
+	if got["status"] != "open" || got["failed_layer"] != float64(3) || got["failure_count"] != float64(1) || got["run_id"] != failedID || cause["kind"] != "deployment" || cause["deployment_version"] != "v7" {
+		t.Fatalf("scenario incident: %v", got)
+	}
+	storedRun := obj(api.call("GET", "/runs/"+failedID, admin, nil, 200))
+	if steps := list(storedRun["steps"]); len(steps) != 2 || obj(steps[0])["setup"] != true || obj(steps[1])["name"] != "Create order" || obj(list(obj(steps[1])["checks"])[0])["message"] != "expected 201" || len(list(storedRun["results"])) != 4 {
+		t.Fatalf("scenario run: %v", storedRun)
+	}
+	report(scenarioRun("pass"), 201)
+	if got := cwIncident(); got["status"] != "resolved" {
+		t.Fatalf("a pass resolves the incident: %v", got)
+	}
+	api.call("GET", "/analytics/trends", admin, nil, 200)
+	api.call("DELETE", "/targets/"+cwID, admin, nil, 204)
+
 	api.call("PUT", "/targets/"+tid+"/agent", admin, map[string]string{"agent_id": "x"}, 400)
 	api.call("PUT", "/targets/"+tid+"/agent", admin, map[string]string{"agent_id": str(agent["id"])}, 200)
 	assignments := obj(api.call("GET", "/agent/v1/assignments", "", nil, 200, "X-Meridian-Agent-Key", key))

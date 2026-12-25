@@ -15,10 +15,13 @@ type fakeRuns struct {
 	results  map[uuid.UUID][]LayerResult
 	finished map[uuid.UUID]string
 	saveErr  error
+
+	scenarios map[uuid.UUID]Run          // stored scenario runs by ID
+	clientIDs map[[2]uuid.UUID]uuid.UUID // (target, client run ID) -> run ID
 }
 
 func newFakeRuns() *fakeRuns {
-	return &fakeRuns{targets: map[uuid.UUID]Target{}, results: map[uuid.UUID][]LayerResult{}, finished: map[uuid.UUID]string{}}
+	return &fakeRuns{targets: map[uuid.UUID]Target{}, results: map[uuid.UUID][]LayerResult{}, finished: map[uuid.UUID]string{}, scenarios: map[uuid.UUID]Run{}, clientIDs: map[[2]uuid.UUID]uuid.UUID{}}
 }
 
 func (f *fakeRuns) Target(_ context.Context, id uuid.UUID) (Target, error) {
@@ -50,6 +53,29 @@ func (f *fakeRuns) InsertCompletedRun(_ context.Context, _ uuid.UUID, trigger st
 	return id, nil
 }
 
+func (f *fakeRuns) InsertScenarioRun(_ context.Context, in ScenarioRun, results []LayerResult) (uuid.UUID, bool, error) {
+	key := [2]uuid.UUID{in.TargetID, in.ClientRunID}
+	if id, ok := f.clientIDs[key]; ok {
+		return id, false, nil
+	}
+	id := uuid.New()
+	f.clientIDs[key] = id
+	f.scenarios[id] = Run{ID: id, TargetID: in.TargetID, OverallStatus: in.Outcome, StartedAt: in.StartedAt, FinishedAt: in.FinishedAt, Results: results, Steps: in.Steps, ErrorReason: in.ErrorReason}
+	return id, true, nil
+}
+func (f *fakeRuns) Run(_ context.Context, id uuid.UUID) (Run, error) {
+	return f.scenarios[id], nil
+}
+func (f *fakeRuns) HasNewerRun(_ context.Context, id uuid.UUID) (bool, error) {
+	run := f.scenarios[id]
+	for _, other := range f.scenarios {
+		if other.ID != id && other.TargetID == run.TargetID && other.OverallStatus != StatusError && !other.FinishedAt.Before(run.FinishedAt) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 type fakeConfigs map[uuid.UUID]Config
 
 func (f fakeConfigs) Config(_ context.Context, id uuid.UUID) (Config, error) {
@@ -64,16 +90,20 @@ type fakeIncidents struct {
 	failures        []int
 	recoveries      int
 	alreadyRecorded bool
+	err             error
 }
 
 func (f *fakeIncidents) RecordFailure(_ context.Context, _, _ uuid.UUID, layer int) (uuid.UUID, string, error) {
 	f.failures = append(f.failures, layer)
 	if f.alreadyRecorded {
-		return uuid.Nil, "deploy_regression", nil
+		return uuid.Nil, "deploy_regression", f.err
 	}
-	return uuid.New(), "deploy_regression", nil
+	return uuid.New(), "deploy_regression", f.err
 }
-func (f *fakeIncidents) RecordRecovery(context.Context, uuid.UUID, time.Time) { f.recoveries++ }
+func (f *fakeIncidents) RecordRecovery(context.Context, uuid.UUID, time.Time) error {
+	f.recoveries++
+	return f.err
+}
 
 type fakeRunner []LayerResult
 

@@ -41,7 +41,7 @@ type Store interface {
 	// target's latest run.
 	UpsertIncident(ctx context.Context, a Attribution) (id uuid.UUID, failureCount int, recorded bool, err error)
 	// ResolveOpenIncidents resolves every open or acknowledged incident of a target.
-	ResolveOpenIncidents(ctx context.Context, targetID uuid.UUID, at time.Time)
+	ResolveOpenIncidents(ctx context.Context, targetID uuid.UUID, at time.Time) error
 }
 
 // Notifier sends alerts for an incident.
@@ -76,8 +76,8 @@ func (s *Service) RecordFailure(ctx context.Context, targetID, runID uuid.UUID, 
 }
 
 // RecordRecovery resolves the target's open incidents after a passing run.
-func (s *Service) RecordRecovery(ctx context.Context, targetID uuid.UUID, at time.Time) {
-	s.store.ResolveOpenIncidents(ctx, targetID, at)
+func (s *Service) RecordRecovery(ctx context.Context, targetID uuid.UUID, at time.Time) error {
+	return s.store.ResolveOpenIncidents(ctx, targetID, at)
 }
 
 // Attribute ranks the likely causes of a failure of targetID at layer.
