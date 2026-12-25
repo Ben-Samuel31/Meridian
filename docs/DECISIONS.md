@@ -297,7 +297,14 @@ Task 3 replaces the fixed "deployment in the last 30 minutes" rule with
   `acknowledged` incident per target and failed layer, and `UpsertIncident`
   records a failure in one statement. Before, concurrent failures could each
   open an incident. Migration 003 first resolves existing duplicates, keeping
-  the most recently seen.
+  the most recently seen; an open survivor takes over the latest
+  acknowledgement among them.
+- **Alerts use each failure's own count.** `UpsertIncident` returns it and
+  `Dispatch` matches rules on it, so overlapping failures cannot skip a
+  threshold.
+- **Upgrading.** Stop older Meridian instances before upgrading, because an
+  old instance cannot open an incident beside an acknowledged one once the
+  index exists.
 - **Acknowledged incidents absorb repeat failures.** They keep their status
   and owner. Before, a repeat failure opened a second incident beside them.
 - **Repeating is safe only for the latest run.** An incident stores only its

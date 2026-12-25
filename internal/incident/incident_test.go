@@ -26,12 +26,12 @@ func (f *fakeStore) AttributionEvidence(_ context.Context, _ uuid.UUID, at time.
 	f.evidenceAt = at
 	return f.evidence, f.evidenceErr
 }
-func (f *fakeStore) UpsertIncident(_ context.Context, a Attribution) (uuid.UUID, bool, error) {
+func (f *fakeStore) UpsertIncident(_ context.Context, a Attribution) (uuid.UUID, int, bool, error) {
 	if f.upsertErr != nil {
-		return uuid.Nil, false, f.upsertErr
+		return uuid.Nil, 0, false, f.upsertErr
 	}
 	if id, ok := f.runs[a.RunID]; ok {
-		return id, false, nil
+		return id, 0, false, nil
 	}
 	id, ok := f.open[[2]any{a.TargetID, a.Layer}]
 	if !ok {
@@ -41,16 +41,21 @@ func (f *fakeStore) UpsertIncident(_ context.Context, a Attribution) (uuid.UUID,
 	}
 	f.counts[id]++
 	f.runs[a.RunID] = id
-	return id, true, nil
+	return id, f.counts[id], true, nil
 }
 func (f *fakeStore) ResolveOpenIncidents(_ context.Context, target uuid.UUID, _ time.Time) {
 	f.resolved = append(f.resolved, target)
 }
 
-type fakeNotifier struct{ dispatched []uuid.UUID }
+type dispatch struct {
+	incident, target uuid.UUID
+	count            int
+}
 
-func (n *fakeNotifier) Dispatch(_ context.Context, id uuid.UUID) {
-	n.dispatched = append(n.dispatched, id)
+type fakeNotifier struct{ dispatched []dispatch }
+
+func (n *fakeNotifier) Dispatch(_ context.Context, incidentID, targetID uuid.UUID, failureCount int) {
+	n.dispatched = append(n.dispatched, dispatch{incidentID, targetID, failureCount})
 }
 
 func newFixture() (*Service, *fakeStore, *fakeNotifier) {
@@ -151,5 +156,17 @@ func TestRepeatedRunDoesNotAlertTwice(t *testing.T) {
 	second, _, err := svc.RecordFailure(context.Background(), target, run, 3)
 	if err != nil || second != first || len(notifier.dispatched) != 1 {
 		t.Fatalf("a repeated run must not alert again: %v %v %v %d", first, second, err, len(notifier.dispatched))
+	}
+}
+
+func TestAlertUsesTheCountTheStoreReturned(t *testing.T) {
+	svc, store, notifier := newFixture()
+	target, id := uuid.New(), uuid.New()
+	store.open[[2]any{target, 3}], store.counts[id] = id, 6
+	if _, _, err := svc.RecordFailure(context.Background(), target, uuid.New(), 3); err != nil {
+		t.Fatal(err)
+	}
+	if want := (dispatch{id, target, 7}); len(notifier.dispatched) != 1 || notifier.dispatched[0] != want {
+		t.Fatalf("dispatched %+v, want %+v", notifier.dispatched, want)
 	}
 }

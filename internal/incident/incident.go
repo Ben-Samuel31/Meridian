@@ -33,18 +33,20 @@ type Store interface {
 	// and how many other targets are failing at at.
 	AttributionEvidence(ctx context.Context, targetID uuid.UUID, at time.Time) (Evidence, error)
 	// UpsertIncident adds the failed run to the unresolved (open or
-	// acknowledged) incident for the target and layer, or opens one, and
-	// returns its ID. recorded is false when the run is already on an
-	// incident. An incident keeps only its latest run ID, so repeating a
-	// call is safe only for the target's latest run.
-	UpsertIncident(ctx context.Context, a Attribution) (id uuid.UUID, recorded bool, err error)
+	// acknowledged) incident for the target and layer, or opens one.
+	// failureCount is this failure's own number on the incident. When the run
+	// is already on an incident, recorded is false, failureCount is 0 and id
+	// is uuid.Nil if a newer run has replaced it meanwhile. An incident keeps
+	// only its latest run ID, so repeating a call is safe only for the
+	// target's latest run.
+	UpsertIncident(ctx context.Context, a Attribution) (id uuid.UUID, failureCount int, recorded bool, err error)
 	// ResolveOpenIncidents resolves every open or acknowledged incident of a target.
 	ResolveOpenIncidents(ctx context.Context, targetID uuid.UUID, at time.Time)
 }
 
 // Notifier sends alerts for an incident.
 type Notifier interface {
-	Dispatch(ctx context.Context, incidentID uuid.UUID)
+	Dispatch(ctx context.Context, incidentID, targetID uuid.UUID, failureCount int)
 }
 
 // Service records failures and recoveries.
@@ -61,13 +63,14 @@ func NewService(store Store, notifier Notifier) *Service {
 
 // RecordFailure opens a new incident, or adds to the unresolved one for the
 // same target and layer. Alerts are only sent for a newly recorded failure,
-// so repeating the target's latest run sends none.
+// so repeating the target's latest run sends none. The returned ID can be
+// uuid.Nil for such a repeat.
 func (s *Service) RecordFailure(ctx context.Context, targetID, runID uuid.UUID, layer int) (uuid.UUID, string, error) {
 	a := s.Attribute(ctx, targetID, layer)
 	a.RunID = runID
-	id, recorded, err := s.store.UpsertIncident(ctx, a)
+	id, count, recorded, err := s.store.UpsertIncident(ctx, a)
 	if recorded {
-		s.notifier.Dispatch(ctx, id)
+		s.notifier.Dispatch(ctx, id, targetID, count)
 	}
 	return id, Summary(layer, a.Causes), err
 }
