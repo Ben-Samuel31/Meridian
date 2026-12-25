@@ -113,8 +113,12 @@ func (s *Server) agentAssignments(c *gin.Context) {
 	s.db.TouchAgent(c, id)
 	// An agent gets only the types it asks for. Without ?types= it gets the
 	// ones meridian-agent can probe.
+	kinds := c.Query("types")
+	if kinds == "" {
+		kinds = "rest,graphql"
+	}
 	wanted := map[string]bool{}
-	for _, kind := range strings.Split(c.DefaultQuery("types", "rest,graphql"), ",") {
+	for _, kind := range strings.Split(kinds, ",") {
 		switch kind {
 		case "rest", "graphql", probe.TypeCentralWatch:
 			wanted[kind] = true
@@ -123,9 +127,6 @@ func (s *Server) agentAssignments(c *gin.Context) {
 			c.JSON(400, gin.H{"error": "types must list rest, graphql or centralwatch"})
 			return
 		}
-	}
-	if len(wanted) == 0 {
-		wanted = map[string]bool{"rest": true, "graphql": true}
 	}
 	targets, err := s.db.AgentTargets(c, id)
 	if err != nil {
