@@ -322,6 +322,22 @@ func TestAPIIntegration(t *testing.T) {
 	api.call("POST", "/targets/"+tid+"/pause", admin, nil, 200)
 	api.call("POST", "/targets/"+uuid.NewString()+"/pause", admin, nil, 404)
 
+	// CentralWatch targets: agent-run only, through both real databases.
+	cwNames := map[string]any{"service": "Shop", "scenario": "Checkout works", "environment": "Production"}
+	cw := obj(api.call("POST", "/targets", admin, map[string]any{"name": "Checkout", "type": "centralwatch", "centralwatch": cwNames}, 201))
+	cwID := str(cw["id"])
+	if got := obj(api.call("GET", "/targets/"+cwID, admin, nil, 200)); obj(obj(got["config"])["centralwatch"])["scenario"] != "Checkout works" {
+		t.Fatalf("centralwatch config: %v", got)
+	}
+	api.call("PUT", "/targets/"+cwID+"/schedule", admin, map[string]int{"interval_seconds": 3600}, 200)
+	api.call("POST", "/targets/"+cwID+"/probe", admin, nil, 409)
+	api.call("POST", "/targets/"+cwID+"/gate", admin, nil, 409)
+	api.call("PUT", "/targets/"+cwID+"/agent", admin, map[string]string{"agent_id": ""}, 200)
+	if scheduled, _ := sched.Stats(); scheduled != 0 {
+		t.Fatalf("scheduled after centralwatch changes: %d", scheduled)
+	}
+	api.call("DELETE", "/targets/"+cwID, admin, nil, 204)
+
 	// Signed deployment webhook.
 	deploy := func(body []byte, secret string) string {
 		mac := hmac.New(sha256.New, []byte(secret))

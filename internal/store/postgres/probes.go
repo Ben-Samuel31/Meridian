@@ -16,10 +16,10 @@ import (
 
 // This file holds targets, probe runs, response baselines and deployments.
 
-const targetColumns = `id,name,base_url,type,schedule_interval_seconds,created_at`
+const targetColumns = `id,name,base_url,type,schedule_interval_seconds,created_at,(SELECT a.id FROM agents a WHERE a.id=targets.agent_id AND a.revoked_at IS NULL)`
 
 func scanTarget(row pgx.Row, t *probe.Target, extra ...any) error {
-	return row.Scan(append([]any{&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt}, extra...)...)
+	return row.Scan(append([]any{&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt, &t.AgentID}, extra...)...)
 }
 
 // CreateTarget inserts a target whose name is unique ignoring case and
@@ -113,9 +113,9 @@ func (s *Store) PauseTarget(ctx context.Context, id uuid.UUID) (probe.Target, er
 }
 
 // ScheduledTargets implements scheduler.Source: targets with an interval that
-// no private agent is assigned to.
+// no private agent is assigned to and that the server is able to probe.
 func (s *Store) ScheduledTargets(ctx context.Context) ([]scheduler.Schedule, error) {
-	rows, err := s.pg.Query(ctx, `SELECT id,schedule_interval_seconds FROM targets WHERE schedule_interval_seconds > 0 AND agent_id IS NULL`)
+	rows, err := s.pg.Query(ctx, `SELECT id,schedule_interval_seconds FROM targets WHERE schedule_interval_seconds > 0 AND agent_id IS NULL AND type <> 'centralwatch'`)
 	if err != nil {
 		return nil, err
 	}

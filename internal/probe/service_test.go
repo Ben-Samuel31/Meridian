@@ -178,3 +178,24 @@ func TestRecordAgentRun(t *testing.T) {
 		t.Fatalf("save error: %v", err)
 	}
 }
+
+type spyRunner struct{ calls int }
+
+func (s *spyRunner) Run(context.Context, Target, Config) ([]LayerResult, bool) {
+	s.calls++
+	return nil, false
+}
+
+func TestExecuteRefusesCentralWatchTargets(t *testing.T) {
+	runner := &spyRunner{}
+	svc, runs, inc, id := setup(runner)
+	runs.targets[id] = Target{ID: id, Type: TypeCentralWatch}
+	for _, trigger := range []string{"manual", "ci_gate", "scheduler"} {
+		if _, err := svc.Execute(context.Background(), id, trigger); err != ErrAgentOnly {
+			t.Fatalf("%s: %v", trigger, err)
+		}
+	}
+	if len(runs.started) != 0 || runner.calls != 0 || inc.recoveries != 0 {
+		t.Fatalf("started %v, runner calls %d, recoveries %d", runs.started, runner.calls, inc.recoveries)
+	}
+}

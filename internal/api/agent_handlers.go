@@ -94,8 +94,10 @@ func (s *Server) assignAgent(c *gin.Context) {
 	}
 	if agentID != nil {
 		s.scheduler.Pause(targetID)
-	} else {
+	} else if t, err := s.target(c, targetID); err == nil && t.Type != probe.TypeCentralWatch {
 		s.scheduler.Upsert(targetID, time.Duration(interval)*time.Second)
+	} else {
+		s.scheduler.Pause(targetID)
 	}
 	c.JSON(200, gin.H{"target_id": targetID, "agent_id": agentID})
 }
@@ -109,6 +111,22 @@ func (s *Server) agentHeartbeat(c *gin.Context) {
 func (s *Server) agentAssignments(c *gin.Context) {
 	id, _ := uuid.Parse(c.GetString("agent_id"))
 	s.db.TouchAgent(c, id)
+	// An agent gets only the types it asks for. Without ?types= it gets the
+	// ones meridian-agent can probe.
+	wanted := map[string]bool{}
+	for _, kind := range strings.Split(c.DefaultQuery("types", "rest,graphql"), ",") {
+		switch kind {
+		case "rest", "graphql", probe.TypeCentralWatch:
+			wanted[kind] = true
+		case "":
+		default:
+			c.JSON(400, gin.H{"error": "types must list rest, graphql or centralwatch"})
+			return
+		}
+	}
+	if len(wanted) == 0 {
+		wanted = map[string]bool{"rest": true, "graphql": true}
+	}
 	targets, err := s.db.AgentTargets(c, id)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "could not load assignments"})
@@ -116,6 +134,9 @@ func (s *Server) agentAssignments(c *gin.Context) {
 	}
 	out := []gin.H{}
 	for _, t := range targets {
+		if !wanted[t.Type] {
+			continue
+		}
 		cfg, err := s.mongo.Config(c, t.ID)
 		if err == nil {
 			out = append(out, gin.H{"target": t, "config": cfg})
@@ -139,6 +160,15 @@ func (s *Server) agentRun(c *gin.Context) {
 	}
 	if assigned, err := s.db.TargetAssignedTo(c, in.TargetID, agentID); err != nil || !assigned {
 		c.JSON(403, gin.H{"error": "target is not assigned to this agent"})
+		return
+	}
+	t, err := s.target(c, in.TargetID)
+	if err != nil {
+		c.JSON(500, gin.H{"error": "could not load the target"})
+		return
+	}
+	if t.Type == probe.TypeCentralWatch {
+		c.JSON(400, gin.H{"error": "centralwatch targets do not accept layer results"})
 		return
 	}
 	runID, err := s.probes.RecordAgentRun(c, probe.AgentRun{AgentID: agentID, TargetID: in.TargetID, StartedAt: in.StartedAt, FinishedAt: in.FinishedAt, OverallStatus: in.OverallStatus, Results: in.Results})

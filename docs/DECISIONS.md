@@ -311,3 +311,20 @@ Task 3 replaces the fixed "deployment in the last 30 minutes" rule with
   latest run ID. Recording that run again counts and alerts nothing; recording
   an older run again would count it twice, or open a new incident if the first
   one is resolved.
+
+## D17. CentralWatch targets are run only by an agent
+
+- **A third target type, `centralwatch`.** It stores an empty `base_url`; its
+  service, scenario and environment names live in the probe configuration and
+  are saved in the request that creates the target. If saving them fails the
+  target is deleted.
+- **The server never probes one.** `probe.Service.Execute` refuses it, which
+  covers manual probes, release gates and the scheduler. The scheduler is also
+  never given one, and workflows refuse it.
+- **Agents opt in.** `GET /agent/v1/assignments` returns `rest` and `graphql`
+  unless `?types=` asks for others, so `meridian-agent` needs no change. An
+  unknown type is a 400.
+- **`agent_id` on targets** names the assigned agent and is omitted once that
+  agent is revoked, so the dashboard can say that nothing is monitoring.
+- **Downgrading.** An older server would try to probe these targets. Delete
+  them before going back.
