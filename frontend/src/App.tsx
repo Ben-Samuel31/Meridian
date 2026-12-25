@@ -55,7 +55,7 @@ export default function App() {
   const [targetStatuses,setTargetStatuses] = useState<Record<string,string>>({}), [showAllTargets,setShowAllTargets] = useState(false), [selectedTargetIDs,setSelectedTargetIDs] = useState<string[]>([])
   const [name,setName] = useState('Demo API'), [baseUrl,setBaseUrl] = useState('https://api.github.com'), [type,setType] = useState('rest')
   const [newScenario,setNewScenario] = useState<CentralWatch>(emptyCentralWatch), [scenario,setScenario] = useState<CentralWatch>(emptyCentralWatch)
-  const [configText,setConfigText] = useState(JSON.stringify(defaultConfig('rest'), null, 2)), [interval,setInterval] = useState('0'), [slo,setSLO] = useState<SLO | null>(null), [sloTarget,setSLOTarget] = useState('99.9'), [sloWindow,setSLOWindow] = useState('720')
+  const [configText,setConfigText] = useState(JSON.stringify(defaultConfig('rest'), null, 2)), [interval,setInterval] = useState('0'), [slo,setSLO] = useState<SLO | null | undefined>(null), [sloTarget,setSLOTarget] = useState('99.9'), [sloWindow,setSLOWindow] = useState('720')
   const load = async () => {
     if (!token) return
     try {
@@ -95,17 +95,22 @@ export default function App() {
   }
   // Replies for a target that is no longer selected must not reach its forms.
   const selectedID = useRef('')
-  const choose = (target:Target) => { selectedID.current = target.id; setSelected(target) }
+  // Everything the detail panel holds is reset here. An undefined SLO means this
+  // target's objective is not known yet, so it cannot be saved over.
+  const choose = (target:Target) => {
+    selectedID.current = target.id; setSelected(target); setRuns([]); setActiveRun(null); setScenario(emptyCentralWatch); setConfigText('')
+    setInterval(String(target.schedule_interval_seconds || 0)); setSLO(undefined); setSLOTarget('99.9'); setSLOWindow('720')
+  }
   const selectTarget = async (target:Target) => {
     const stale = () => selectedID.current !== target.id
-    setError(''); choose(target); setScenario(emptyCentralWatch); setConfigText(''); setActiveRun(null); setBusy(`target-${target.id}`)
+    setError(''); choose(target); setBusy(`target-${target.id}`)
     try {
       const [detail,loadedRuns] = await Promise.all([request(`/targets/${target.id}`,token), request(`/targets/${target.id}/runs`,token)])
       if (detail.config?.centralwatch) setScenarioLabel(target.id, detail.config.centralwatch)
       if (stale()) return
       setRuns(loadedRuns); setScenario(detail.config?.centralwatch || emptyCentralWatch); setConfigText(JSON.stringify(detail.config || defaultConfig(target.type),null,2)); setInterval(String(detail.target.schedule_interval_seconds || 0))
       if (loadedRuns[0]) setTargetStatuses(previous => ({...previous,[target.id]:loadedRuns[0].overall_status}))
-      try { const value=await request(`/targets/${target.id}/slo`,token); if (stale()) return; setSLO(value); setSLOTarget(String(value.target_uptime_percent)); setSLOWindow(String(value.window_hours)) } catch { if (stale()) return; setSLO(null); setSLOTarget('99.9'); setSLOWindow('720') }
+      try { const value=await request(`/targets/${target.id}/slo`,token); if (stale()) return; setSLO(value); setSLOTarget(String(value.target_uptime_percent)); setSLOWindow(String(value.window_hours)) } catch(e) { if (stale()) return; if ((e as Error & {status?:number}).status===404) setSLO(null); else setError(`SLO: ${(e as Error).message}`) }
     } catch(e) { if (!stale()) setError((e as Error).message) } finally { if (!stale()) setBusy('') }
   }
   const create = async (e:FormEvent) => {
@@ -119,20 +124,25 @@ export default function App() {
       const config=defaultConfig(type)
       // The server saves a CentralWatch scenario together with its target.
       if (!agentOnly) await request(`/targets/${target.id}/config`,token,{method:'PUT',body:JSON.stringify(config)})
-      setTargets(previous => [target,...previous]); choose(target); setScenario(agentOnly?newScenario:emptyCentralWatch); if (agentOnly) setNewScenario(emptyCentralWatch); setRuns([]); setActiveRun(null); setConfigText(JSON.stringify(config,null,2)); setInterval('0'); setNotice(agentOnly?`${target.name} was added. Assign a CentralWatch agent and set an interval.`:`${target.name} was added. Configure it, then run a probe.`)
+      setTargets(previous => [target,...previous]); choose(target); setSLO(null); setConfigText(JSON.stringify(config,null,2)); if (agentOnly) { setScenario(newScenario); setNewScenario(emptyCentralWatch) } setNotice(agentOnly?`${target.name} was added. Assign a CentralWatch agent and set an interval.`:`${target.name} was added. Configure it, then run a probe.`)
     } catch(e) { const err = e as Error & {status?:number}; if (err.status === 409) setToast({tone:'warning',title:'Duplicate target name',message:err.message}); else setError(err.message) } finally { setBusy('') }
   }
   const showRun = async (run:Run) => {
+    const stale = () => selectedID.current !== run.target_id
+    if (stale()) return
     setError(''); setActiveRun(run); setBusy(`run-${run.id}`)
-    try { setActiveRun(await request(`/runs/${run.id}`,token)) } catch(e) { setError((e as Error).message) } finally { setBusy('') }
+    try { const full=await request(`/runs/${run.id}`,token); if (!stale()) setActiveRun(full) } catch(e) { if (!stale()) setError((e as Error).message) } finally { if (!stale()) setBusy('') }
   }
   const probe = async () => {
     if(!selected) return
+    const stale = () => selectedID.current !== selected.id
     setError(''); setBusy('probe')
     try {
       const run=await request(`/targets/${selected.id}/probe`,token,{method:'POST'})
-      setRuns(previous => [run,...previous]); setActiveRun(run); setTargetStatuses(previous => ({...previous,[selected.id]:run.overall_status})); setNotice(run.overall_status === 'pass' ? 'Probe passed all configured checks.' : 'Probe finished with a failure. Review the layer details below.'); await load()
-    } catch(e) { setError((e as Error).message) } finally { setBusy('') }
+      setTargetStatuses(previous => ({...previous,[selected.id]:run.overall_status}))
+      if (!stale()) { setRuns(previous => [run,...previous]); setActiveRun(run); setNotice(run.overall_status === 'pass' ? 'Probe passed all configured checks.' : 'Probe finished with a failure. Review the layer details below.') }
+      await load()
+    } catch(e) { if (!stale()) setError((e as Error).message) } finally { if (!stale()) setBusy('') }
   }
   const saveConfig = async () => {
     if(!selected) return
@@ -161,7 +171,7 @@ export default function App() {
     if (target) await selectTarget(target)
     await showRun({id:incident.run_id,target_id:incident.target_id,overall_status:'fail',started_at:incident.created_at})
   }
-  const saveSLO = async () => { if(!selected)return; setBusy('slo');setError('');try{await request(`/targets/${selected.id}/slo`,token,{method:'PUT',body:JSON.stringify({target_uptime_percent:Number(sloTarget),window_hours:Number(sloWindow)})});const value=await request(`/targets/${selected.id}/slo`,token);setSLO(value);setNotice('Reliability target saved.')}catch(e){setError(`SLO: ${(e as Error).message}`)}finally{setBusy('')} }
+  const saveSLO = async () => { if(!selected)return; setBusy('slo');setError('');try{await request(`/targets/${selected.id}/slo`,token,{method:'PUT',body:JSON.stringify({target_uptime_percent:Number(sloTarget),window_hours:Number(sloWindow)})});const value=await request(`/targets/${selected.id}/slo`,token);if(selectedID.current===selected.id)setSLO(value);setNotice('Reliability target saved.')}catch(e){setError(`SLO: ${(e as Error).message}`)}finally{setBusy('')} }
   const updateIncident = async (incident:Incident, action:'acknowledge'|'resolve', payload:{owner?:string;note:string}) => {
     setError(''); setBusy(`incident-${incident.id}`)
     try { await request(`/incidents/${incident.id}/${action}`,token,{method:'POST',body:JSON.stringify(payload)}); setNotice(action==='acknowledge' ? `You are now looking after ${incident.target_name}.` : `${incident.target_name} was marked resolved.`); await load() } catch(e) { setError(`Incident: ${(e as Error).message}`) } finally { setBusy('') }
@@ -191,7 +201,7 @@ export default function App() {
     <section className="grid"><aside className="targets-panel"><div className="panel-heading"><div><p className="eyebrow">MONITORED SERVICES</p><h2>Targets</h2></div><span className="count">{targets.length}</span></div><form className="stack" onSubmit={create}><label>Target name<input placeholder="e.g. GitHub API" value={name} onChange={e=>setName(e.target.value)} required/></label>{type===CENTRALWATCH?<CentralWatchFields value={newScenario} onChange={setNewScenario}/>:<label>Base URL<input placeholder="https://api.example.com" value={baseUrl} onChange={e=>setBaseUrl(e.target.value)} required/></label>}<label>Protocol<select value={type} onChange={e=>setType(e.target.value)}><option value="rest">REST</option><option value="graphql">GraphQL</option><option value={CENTRALWATCH}>CentralWatch scenario</option></select></label><button disabled={busy==='create'}>{busy==='create'?'Adding target...':'Add target'}</button></form><div className="target-list">{targets.length===0?<p className="muted">Add a target to begin monitoring.</p>:targets.map(target=><button key={target.id} className={selected?.id===target.id?'target selected':'target'} onClick={()=>selectTarget(target)} disabled={busy===`target-${target.id}`}><span className={`status-dot ${targetStatuses[target.id] || 'unknown'}`}/><span><strong>{target.name}</strong><small>{target.type} - {whereOf(target)}</small></span><small>{target.schedule_interval_seconds ? `Every ${target.schedule_interval_seconds}s` : target.type===CENTRALWATCH ? 'Not scheduled' : 'Manual'}</small></button>)}</div>{targets.length>3&&<button className="secondary view-all-runs" onClick={()=>setShowAllTargets(true)}>View all {targets.length} targets</button>}</aside>
       <section className="detail">{selected ? <><div className="detail-title"><div><p className="eyebrow">{selected.type} TARGET</p><h2>{selected.name}</h2><p>{selected.type===CENTRALWATCH?whereOf(selected):selected.base_url}</p>{selected.type===CENTRALWATCH&&!selected.agent_id&&<p className="muted">Assign a CentralWatch agent to start monitoring.</p>}<span className={`health ${selectedStatus || 'unknown'}`}>{healthCopy}</span></div><div className="actions">{canOperate&&selected.type!==CENTRALWATCH&&<button onClick={probe} disabled={busy==='probe'}>{busy==='probe'?'Running probe...':'Run probe'}</button>}{canAdmin&&<button className="danger" onClick={deleteTarget} disabled={busy==='delete'}>{busy==='delete'?'Deleting...':'Delete target'}</button>}</div></div>
         {canAdmin&&<div className="control-row"><label>Recurring probe interval <small>0 disables scheduling</small><input type="number" min="0" step="30" value={interval} onChange={e=>setInterval(e.target.value)} /></label><div className="schedule-actions"><button className="secondary" onClick={saveSchedule} disabled={busy==='schedule'}>{busy==='schedule'?'Saving...':'Save schedule'}</button><button className="danger" onClick={pauseScheduledProbes} disabled={busy==='pause' || Number(interval)===0}>{busy==='pause'?'Pausing...':'Pause scheduled probes'}</button></div></div>}
-        <section className="slo-control"><div><p className="eyebrow">RELIABILITY TARGET</p><h3>Service-level objective</h3><p>{slo?.state==='breached'?'Error budget breached - this target is below its reliability target.':slo?.state==='at_risk'?'Error budget is nearly exhausted.':'Set the percentage of probes that should pass.'}</p></div><label>Target uptime (%)<input value={sloTarget} onChange={e=>setSLOTarget(e.target.value)} type="number" min="0.001" max="99.999" step="0.001" /></label><label>Window<select value={sloWindow} onChange={e=>setSLOWindow(e.target.value)}><option value="24">24 hours</option><option value="168">7 days</option><option value="720">30 days</option></select></label><button onClick={saveSLO} disabled={busy==='slo'}>{busy==='slo'?'Saving...':'Save SLO'}</button>{slo&&<div className={`slo-status ${slo.state}`}><strong>{slo.state?.replace('_',' ')}</strong><span>{slo.actual_uptime_percent?.toFixed(2) ?? 0}% actual uptime · {slo.error_budget_remaining?.toFixed(2) ?? 0} failures remaining</span></div>}</section>
+        <section className="slo-control"><div><p className="eyebrow">RELIABILITY TARGET</p><h3>Service-level objective</h3><p>{slo?.state==='breached'?'Error budget breached - this target is below its reliability target.':slo?.state==='at_risk'?'Error budget is nearly exhausted.':'Set the percentage of probes that should pass.'}</p></div><label>Target uptime (%)<input value={sloTarget} onChange={e=>setSLOTarget(e.target.value)} type="number" min="0.001" max="99.999" step="0.001" /></label><label>Window<select value={sloWindow} onChange={e=>setSLOWindow(e.target.value)}><option value="24">24 hours</option><option value="168">7 days</option><option value="720">30 days</option></select></label><button onClick={saveSLO} disabled={busy==='slo'||slo===undefined}>{busy==='slo'?'Saving...':'Save SLO'}</button>{slo&&<div className={`slo-status ${slo.state}`}><strong>{slo.state?.replace('_',' ')}</strong><span>{slo.actual_uptime_percent?.toFixed(2) ?? 0}% actual uptime · {slo.error_budget_remaining?.toFixed(2) ?? 0} failures remaining</span></div>}</section>
         {canAdmin&&selected.type===CENTRALWATCH&&<details className="config"><summary>CentralWatch scenario <span>Edit service, scenario, and environment</span></summary><form className="stack" onSubmit={e=>{e.preventDefault();saveConfig()}}><CentralWatchFields value={scenario} onChange={setScenario}/><button disabled={busy==='config'}>{busy==='config'?'Saving...':'Save scenario'}</button></form></details>}
         {canAdmin&&selected.type!==CENTRALWATCH&&<details className="config"><summary>Probe configuration <span>Edit timeout, auth, contract, and assertions</span></summary><textarea aria-label="Probe configuration JSON" value={configText} onChange={e=>setConfigText(e.target.value)} spellCheck="false" /><div className="config-actions"><small>JSON is validated before it is saved.</small><button onClick={saveConfig} disabled={busy==='config'}>{busy==='config'?'Saving...':'Save configuration'}</button></div></details>}
         <section className="investigation"><div className="section-heading"><div><p className="eyebrow">INVESTIGATE</p><h3>{activeRun ? 'Run details' : 'Recent runs'}</h3></div>{activeRun&&<button className="ghost compact" onClick={()=>setActiveRun(null)}>Back to runs</button>}</div>{activeRun?<RunDetails run={activeRun}/>:<RunList runs={runs} emptyText={selected.type===CENTRALWATCH?'No runs yet. Results appear when the assigned CentralWatch agent reports them.':undefined} loading={busy.startsWith('run-')} onSelect={showRun} onViewAll={()=>setShowAllRuns(true)}/>}</section>
