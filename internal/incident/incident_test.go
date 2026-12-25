@@ -16,8 +16,9 @@ type fakeStore struct {
 	evidenceAt  time.Time
 	open        map[[2]any]uuid.UUID // (target, layer) -> incident
 	counts      map[uuid.UUID]int
+	runs        map[uuid.UUID]uuid.UUID // run -> incident
 	created     []Attribution
-	touchErr    error
+	upsertErr   error
 	resolved    []uuid.UUID
 }
 
@@ -25,26 +26,22 @@ func (f *fakeStore) AttributionEvidence(_ context.Context, _ uuid.UUID, at time.
 	f.evidenceAt = at
 	return f.evidence, f.evidenceErr
 }
-func (f *fakeStore) TouchOpenIncident(_ context.Context, a Attribution) (int64, error) {
-	if f.touchErr != nil {
-		return 0, f.touchErr
+func (f *fakeStore) UpsertIncident(_ context.Context, a Attribution) (uuid.UUID, bool, error) {
+	if f.upsertErr != nil {
+		return uuid.Nil, false, f.upsertErr
+	}
+	if id, ok := f.runs[a.RunID]; ok {
+		return id, false, nil
 	}
 	id, ok := f.open[[2]any{a.TargetID, a.Layer}]
 	if !ok {
-		return 0, nil
+		id = uuid.New()
+		f.open[[2]any{a.TargetID, a.Layer}] = id
+		f.created = append(f.created, a)
 	}
 	f.counts[id]++
-	return 1, nil
-}
-func (f *fakeStore) LatestOpenIncident(_ context.Context, target uuid.UUID, layer int) (uuid.UUID, error) {
-	return f.open[[2]any{target, layer}], nil
-}
-func (f *fakeStore) CreateIncident(_ context.Context, a Attribution) (uuid.UUID, error) {
-	id := uuid.New()
-	f.open[[2]any{a.TargetID, a.Layer}] = id
-	f.counts[id] = 1
-	f.created = append(f.created, a)
-	return id, nil
+	f.runs[a.RunID] = id
+	return id, true, nil
 }
 func (f *fakeStore) ResolveOpenIncidents(_ context.Context, target uuid.UUID, _ time.Time) {
 	f.resolved = append(f.resolved, target)
@@ -57,7 +54,7 @@ func (n *fakeNotifier) Dispatch(_ context.Context, id uuid.UUID) {
 }
 
 func newFixture() (*Service, *fakeStore, *fakeNotifier) {
-	store := &fakeStore{open: map[[2]any]uuid.UUID{}, counts: map[uuid.UUID]int{}}
+	store := &fakeStore{open: map[[2]any]uuid.UUID{}, counts: map[uuid.UUID]int{}, runs: map[uuid.UUID]uuid.UUID{}}
 	notifier := &fakeNotifier{}
 	return NewService(store, notifier), store, notifier
 }
@@ -129,7 +126,7 @@ func TestMissingHistoryStillRecordsTheIncident(t *testing.T) {
 
 func TestStoreErrorsSuppressAlerts(t *testing.T) {
 	svc, store, notifier := newFixture()
-	store.touchErr = errors.New("db down")
+	store.upsertErr = errors.New("db down")
 	if _, _, err := svc.RecordFailure(context.Background(), uuid.New(), uuid.New(), 4); err == nil {
 		t.Fatal("expected the store error")
 	}
@@ -144,5 +141,15 @@ func TestRecoveryResolvesTarget(t *testing.T) {
 	svc.RecordRecovery(context.Background(), target, time.Now())
 	if len(store.resolved) != 1 || store.resolved[0] != target {
 		t.Fatalf("resolved %v", store.resolved)
+	}
+}
+
+func TestRepeatedRunDoesNotAlertTwice(t *testing.T) {
+	svc, _, notifier := newFixture()
+	target, run := uuid.New(), uuid.New()
+	first, _, _ := svc.RecordFailure(context.Background(), target, run, 3)
+	second, _, err := svc.RecordFailure(context.Background(), target, run, 3)
+	if err != nil || second != first || len(notifier.dispatched) != 1 {
+		t.Fatalf("a repeated run must not alert again: %v %v %v %d", first, second, err, len(notifier.dispatched))
 	}
 }

@@ -32,13 +32,12 @@ type Store interface {
 	// DeploymentLookback before at (newest first, at most MaxDeployments),
 	// and how many other targets are failing at at.
 	AttributionEvidence(ctx context.Context, targetID uuid.UUID, at time.Time) (Evidence, error)
-	// TouchOpenIncident updates the open incident for the target and layer, if
-	// any, with the new run and attribution, and increments its failure count. It returns the
-	// number of incidents updated.
-	TouchOpenIncident(ctx context.Context, a Attribution) (int64, error)
-	// LatestOpenIncident returns the most recently seen open incident for the target and layer.
-	LatestOpenIncident(ctx context.Context, targetID uuid.UUID, layer int) (uuid.UUID, error)
-	CreateIncident(ctx context.Context, a Attribution) (uuid.UUID, error)
+	// UpsertIncident adds the failed run to the unresolved (open or
+	// acknowledged) incident for the target and layer, or opens one, and
+	// returns its ID. recorded is false when the run is already on an
+	// incident. An incident keeps only its latest run ID, so repeating a
+	// call is safe only for the target's latest run.
+	UpsertIncident(ctx context.Context, a Attribution) (id uuid.UUID, recorded bool, err error)
 	// ResolveOpenIncidents resolves every open or acknowledged incident of a target.
 	ResolveOpenIncidents(ctx context.Context, targetID uuid.UUID, at time.Time)
 }
@@ -60,15 +59,17 @@ func NewService(store Store, notifier Notifier) *Service {
 	return &Service{store: store, notifier: notifier, now: time.Now}
 }
 
-// RecordFailure opens a new incident, or adds to the open one for the same
-// target and layer, then dispatches alerts. Alerts are only sent when the
-// incident was recorded successfully.
+// RecordFailure opens a new incident, or adds to the unresolved one for the
+// same target and layer. Alerts are only sent for a newly recorded failure,
+// so repeating the target's latest run sends none.
 func (s *Service) RecordFailure(ctx context.Context, targetID, runID uuid.UUID, layer int) (uuid.UUID, string, error) {
-	id, verdict, err := s.attribute(ctx, targetID, runID, layer)
-	if err == nil {
+	a := s.Attribute(ctx, targetID, layer)
+	a.RunID = runID
+	id, recorded, err := s.store.UpsertIncident(ctx, a)
+	if recorded {
 		s.notifier.Dispatch(ctx, id)
 	}
-	return id, verdict, err
+	return id, Summary(layer, a.Causes), err
 }
 
 // RecordRecovery resolves the target's open incidents after a passing run.
@@ -97,20 +98,4 @@ func (s *Service) Attribute(ctx context.Context, targetID uuid.UUID, layer int) 
 		a.DeployID, a.DeployDeltaMins = a.Causes[best].DeploymentID, *a.Causes[best].MinutesBefore
 	}
 	return a
-}
-
-func (s *Service) attribute(ctx context.Context, targetID, runID uuid.UUID, layer int) (uuid.UUID, string, error) {
-	a := s.Attribute(ctx, targetID, layer)
-	a.RunID = runID
-	verdict := Summary(layer, a.Causes)
-	updated, err := s.store.TouchOpenIncident(ctx, a)
-	if err != nil {
-		return uuid.Nil, verdict, err
-	}
-	if updated > 0 {
-		id, err := s.store.LatestOpenIncident(ctx, targetID, layer)
-		return id, verdict, err
-	}
-	id, err := s.store.CreateIncident(ctx, a)
-	return id, verdict, err
 }
