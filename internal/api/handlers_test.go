@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -31,6 +33,7 @@ type fakeStore struct {
 	touched  int
 	deploys  []string // target/version/source/delivery of recorded deployments
 
+	erroring    uuid.UUID // target whose latest run is an error run
 	targetErr   error
 	assignments int // AssignAgent calls
 }
@@ -148,6 +151,7 @@ type fakeAuth struct {
 	tokens   map[string]auth.APIToken // token hash -> token
 	sessions map[uuid.UUID][2]string  // session -> email, role
 	agents   map[string]uuid.UUID     // key hash -> agent
+	agentErr error
 }
 
 func (f *fakeAuth) ActiveAPIToken(_ context.Context, hash string) (auth.APIToken, error) {
@@ -170,9 +174,12 @@ func (f *fakeAuth) CreateSession(context.Context, uuid.UUID, time.Time) (uuid.UU
 	return uuid.New(), nil
 }
 func (f *fakeAuth) ActiveAgentID(_ context.Context, hash string) (uuid.UUID, error) {
+	if f.agentErr != nil {
+		return uuid.Nil, f.agentErr
+	}
 	id, ok := f.agents[hash]
 	if !ok {
-		return uuid.Nil, errors.New("no rows")
+		return uuid.Nil, auth.ErrRevokedAgentKey
 	}
 	return id, nil
 }
@@ -184,8 +191,10 @@ func (f *fakeAuth) UseRecoveryCode(context.Context, uuid.UUID, string) error {
 }
 
 type fakeProber struct {
-	executed []string
-	err      error
+	executed  []string
+	scenarios []probe.ScenarioRun
+	runIDs    map[uuid.UUID]uuid.UUID // client run ID -> run ID
+	err       error
 }
 
 func (f *fakeProber) Execute(_ context.Context, id uuid.UUID, trigger string) (probe.Run, error) {
@@ -198,6 +207,19 @@ func (f *fakeProber) Execute(_ context.Context, id uuid.UUID, trigger string) (p
 func (f *fakeProber) RecordAgentRun(_ context.Context, in probe.AgentRun) (uuid.UUID, error) {
 	f.executed = append(f.executed, "agent:"+in.TargetID.String())
 	return uuid.New(), nil
+}
+
+func (f *fakeProber) RecordScenarioRun(_ context.Context, in probe.ScenarioRun) (uuid.UUID, bool, error) {
+	if f.err != nil {
+		return uuid.Nil, false, f.err
+	}
+	if id, ok := f.runIDs[in.ClientRunID]; ok {
+		return id, false, nil
+	}
+	id := uuid.New()
+	f.runIDs[in.ClientRunID] = id
+	f.scenarios = append(f.scenarios, in)
+	return id, true, nil
 }
 
 type harness struct {
@@ -213,7 +235,7 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	gin.SetMode(gin.TestMode)
-	h := &harness{t: t, db: newFakeStore(), auth: &fakeAuth{tokens: map[string]auth.APIToken{}, sessions: map[uuid.UUID][2]string{}, agents: map[string]uuid.UUID{}}, probes: &fakeProber{}, cfgs: &fakeConfigStore{saved: map[uuid.UUID]probe.Config{}}, sched: &fakeScheduler{}, signer: auth.NewSigner("test-secret")}
+	h := &harness{t: t, db: newFakeStore(), auth: &fakeAuth{tokens: map[string]auth.APIToken{}, sessions: map[uuid.UUID][2]string{}, agents: map[string]uuid.UUID{}}, probes: &fakeProber{runIDs: map[uuid.UUID]uuid.UUID{}}, cfgs: &fakeConfigStore{saved: map[uuid.UUID]probe.Config{}}, sched: &fakeScheduler{}, signer: auth.NewSigner("test-secret")}
 	s := New(Deps{
 		Config:    config.Config{CORSOrigins: config.DefaultCORSOrigins},
 		Store:     h.db,
@@ -559,5 +581,231 @@ func TestCreateWorkflowReportsAFailedTargetLoad(t *testing.T) {
 	code, _ := h.do("POST", "/workflows", h.session("admin"), `{"target_id":"`+uuid.NewString()+`","name":"w","steps":[{"path":"/x"}]}`)
 	if code != 500 {
 		t.Fatalf("code %d", code)
+	}
+}
+
+// scenarioBody returns a valid failed run of target, with the given top-level
+// fields replaced.
+func scenarioBody(target uuid.UUID, replace map[string]any) string {
+	body := map[string]any{
+		"run_id": uuid.NewString(), "target_id": target, "outcome": "fail",
+		"started_at": "2026-01-01T12:00:00Z", "finished_at": "2026-01-01T12:00:02Z",
+		"steps": []any{scenarioStep("fail", nil)},
+	}
+	for k, v := range replace {
+		body[k] = v
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}
+
+func scenarioStep(status string, replace map[string]any) map[string]any {
+	step := map[string]any{
+		"name": "Create order", "setup": false, "status": status, "duration_ms": 120, "http_status": 500, "transport_failed": false,
+		"checks": []any{map[string]any{"kind": "status", "passed": status == "pass", "message": "expected 201"}},
+	}
+	for k, v := range replace {
+		step[k] = v
+	}
+	return step
+}
+
+const scenarioPath = "/agent/v1/scenario-runs"
+
+func TestScenarioRunEndpoint(t *testing.T) {
+	h := newHarness(t)
+	agent, key := h.agent()
+	target, other, rest := h.centralWatchTarget(), h.centralWatchTarget(), uuid.New()
+	h.db.targets[rest] = probe.Target{ID: rest, Type: "rest"}
+	h.db.assigned[target], h.db.assigned[rest] = agent, agent
+
+	body := scenarioBody(target, map[string]any{"future_field": "ignored"})
+	if code, _ := h.asAgent("POST", scenarioPath, "meridian_agent_wrong", body); code != 401 {
+		t.Fatalf("bad key: %d", code)
+	}
+	if code, _ := h.asAgent("POST", scenarioPath, key, scenarioBody(other, nil)); code != 403 {
+		t.Fatalf("unassigned: %d", code)
+	}
+	if code, _ := h.asAgent("POST", scenarioPath, key, scenarioBody(rest, nil)); code != 400 {
+		t.Fatalf("rest target: %d", code)
+	}
+	if len(h.probes.scenarios) != 0 || h.db.touched != 0 {
+		t.Fatalf("refused runs were recorded: %+v", h.probes.scenarios)
+	}
+	code, first := h.asAgent("POST", scenarioPath, key, body)
+	if code != 201 || first["id"] == nil {
+		t.Fatalf("first: %d %v", code, first)
+	}
+	if code, again := h.asAgent("POST", scenarioPath, key, body); code != 200 || again["id"] != first["id"] {
+		t.Fatalf("resend: %d %v, first %v", code, again, first)
+	}
+	if h.db.touched != 2 {
+		t.Fatalf("touched %d", h.db.touched)
+	}
+	got := h.probes.scenarios[0]
+	want := probe.ScenarioStep{Name: "Create order", Status: "fail", DurationMS: 120, HTTPStatus: 500, Checks: []probe.ScenarioCheck{{Kind: "status", Message: "expected 201"}}}
+	if got.AgentID != agent || got.TargetID != target || got.Outcome != "fail" || got.FinishedAt.Sub(got.StartedAt) != 2*time.Second || len(got.Steps) != 1 || !reflect.DeepEqual(got.Steps[0], want) {
+		t.Fatalf("recorded: %+v", got)
+	}
+
+	// The agent retries only when told that the run was not fully handled.
+	h.probes.err = probe.ErrSaveIncident
+	if code, _ := h.asAgent("POST", scenarioPath, key, body); code != 500 {
+		t.Fatalf("incident failure: %d", code)
+	}
+}
+
+func TestScenarioRunValidation(t *testing.T) {
+	h := newHarness(t)
+	agent, key := h.agent()
+	target := h.centralWatchTarget()
+	h.db.assigned[target] = agent
+	steps := func(n int, step any) []any {
+		out := make([]any, n)
+		for i := range out {
+			out[i] = step
+		}
+		return out
+	}
+	pass, fail := scenarioStep("pass", nil), scenarioStep("fail", nil)
+	// Characters are counted, not bytes.
+	atLimit, tooLong := strings.Repeat("é", 1000), strings.Repeat("é", 1001)
+	checkSaying := func(message string) []any {
+		return []any{map[string]any{"kind": "status", "passed": false, "message": message}}
+	}
+	for name, tc := range map[string]struct {
+		replace map[string]any
+		want    int
+	}{
+		"no run_id":                {map[string]any{"run_id": nil}, 400},
+		"no target_id":             {map[string]any{"target_id": nil}, 400},
+		"no finished_at":           {map[string]any{"finished_at": nil}, 400},
+		"bad outcome":              {map[string]any{"outcome": "skip"}, 400},
+		"fail, no failed step":     {map[string]any{"steps": steps(1, pass)}, 400},
+		"pass, failed step":        {map[string]any{"outcome": "pass"}, 400},
+		"pass, no steps":           {map[string]any{"outcome": "pass", "steps": steps(0, nil)}, 400},
+		"error, no reason":         {map[string]any{"outcome": "error", "steps": nil}, 400},
+		"error, blank reason":      {map[string]any{"outcome": "error", "error_reason": " "}, 400},
+		"error, long reason":       {map[string]any{"outcome": "error", "error_reason": tooLong}, 400},
+		"bad step status":          {map[string]any{"steps": []any{fail, scenarioStep("skip", nil)}}, 400},
+		"negative duration":        {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"duration_ms": -1}))}, 400},
+		"201 steps":                {map[string]any{"steps": steps(201, fail)}, 400},
+		"long step message":        {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"message": tooLong}))}, 400},
+		"long check message":       {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"checks": checkSaying(tooLong)}))}, 400},
+		"long step name":           {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"name": tooLong}))}, 400},
+		"long check kind":          {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"checks": []any{map[string]any{"kind": tooLong}}}))}, 400},
+		"1,000-character names":    {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"name": atLimit, "checks": []any{map[string]any{"kind": atLimit}}}))}, 201},
+		"200 steps":                {map[string]any{"steps": steps(200, fail)}, 201},
+		"1,000-character messages": {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"message": atLimit, "checks": checkSaying(atLimit)}))}, 201},
+		"pass":                     {map[string]any{"outcome": "pass", "steps": steps(1, pass)}, 201},
+		"error without steps":      {map[string]any{"outcome": "error", "steps": nil, "error_reason": "secret is missing"}, 201},
+	} {
+		recorded := len(h.probes.scenarios)
+		code, body := h.asAgent("POST", scenarioPath, key, scenarioBody(target, tc.replace))
+		if code != tc.want || (len(h.probes.scenarios) > recorded) != (tc.want == 201) {
+			t.Errorf("%s: %d %v, want %d", name, code, body, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "{", "[]", scenarioBody(target, nil) + "x"} {
+		if code, _ := h.asAgent("POST", scenarioPath, key, bad); code != 400 {
+			t.Errorf("%.10q: %d", bad, code)
+		}
+	}
+}
+
+// endless is a request body that never ends and counts what was read.
+type endless struct{ read int }
+
+func (e *endless) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	e.read += len(p)
+	return len(p), nil
+}
+
+func TestScenarioRunSizeLimit(t *testing.T) {
+	h := newHarness(t)
+	agent, key := h.agent()
+	target := h.centralWatchTarget()
+	h.db.assigned[target] = agent
+	body := scenarioBody(target, nil)
+	const limit = 1 << 20
+	if code, _ := h.asAgent("POST", scenarioPath, key, body+strings.Repeat(" ", limit-len(body))); code != 201 {
+		t.Fatalf("at the limit: %d", code)
+	}
+	if code, _ := h.asAgent("POST", scenarioPath, key, body+strings.Repeat(" ", limit-len(body)+1)); code != 413 {
+		t.Fatalf("one byte over: %d", code)
+	}
+	stream := &endless{}
+	req := httptest.NewRequest("POST", scenarioPath, stream)
+	req.Header.Set("X-Meridian-Agent-Key", key)
+	rec := httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, req)
+	if rec.Code != 413 || stream.read > 2*limit {
+		t.Fatalf("endless body: %d after %d bytes", rec.Code, stream.read)
+	}
+}
+
+func TestScenarioRunKeepsOnlyWhatItMayStore(t *testing.T) {
+	h := newHarness(t)
+	agent, key := h.agent()
+	target := h.centralWatchTarget()
+	h.db.assigned[target] = agent
+	// PostgreSQL cannot store NUL, and a refused result would hide a failure.
+	step := scenarioStep("fail", map[string]any{"name": "Pay\x00", "message": "got \x00", "checks": []any{map[string]any{"kind": "status\x00", "message": "\x00no"}}})
+	if code, body := h.asAgent("POST", scenarioPath, key, scenarioBody(target, map[string]any{"error_reason": "only for errors", "steps": []any{step}})); code != 201 {
+		t.Fatalf("%d %v", code, body)
+	}
+	got := h.probes.scenarios[0]
+	if got.ErrorReason != "" || got.Steps[0].Name != "Pay" || got.Steps[0].Message != "got " || got.Steps[0].Checks[0] != (probe.ScenarioCheck{Kind: "status", Message: "no"}) {
+		t.Fatalf("recorded: %+v", got)
+	}
+}
+
+func (f *fakeStore) WindowStats(context.Context, int) ([]store.TargetWindowStats, error) {
+	out := []store.TargetWindowStats{}
+	for id := range f.targets {
+		out = append(out, store.TargetWindowStats{ID: id})
+	}
+	return out, nil
+}
+func (f *fakeStore) TargetSummaries(context.Context) map[uuid.UUID]probe.Target { return f.targets }
+func (f *fakeStore) LatestRuns(context.Context) map[uuid.UUID]store.LatestRun {
+	return map[uuid.UUID]store.LatestRun{f.erroring: {Status: probe.StatusError, At: time.Now()}}
+}
+func (f *fakeStore) HourlyCounts(context.Context, time.Time, int) map[uuid.UUID]map[int][2]int {
+	return nil
+}
+func (f *fakeStore) SLOWindows(context.Context) []store.SLOWindow { return nil }
+
+func TestErrorRunLooksNeitherHealthyNorFailing(t *testing.T) {
+	h := newHarness(t)
+	h.db.erroring = h.centralWatchTarget()
+	code, body := h.do("GET", "/overview", h.session("viewer"), "")
+	totals := body["totals"].(map[string]any)
+	if code != 200 || totals["passing"] != 0.0 || totals["failing"] != 0.0 || totals["no_data"] != 1.0 {
+		t.Fatalf("%d %v", code, totals)
+	}
+	if got := body["targets"].([]any)[0].(map[string]any)["latest_status"]; got != "error" {
+		t.Fatalf("latest_status %v", got)
+	}
+}
+
+func TestAgentAuthTellsAnOutageFromABadKey(t *testing.T) {
+	h := newHarness(t)
+	_, key := h.agent()
+	for name, bad := range map[string]string{"missing": "", "malformed": "nope", "unknown or revoked": auth.AgentKeyPrefix + "gone"} {
+		if code, _ := h.asAgent("POST", "/agent/v1/heartbeat", bad, ""); code != 401 {
+			t.Errorf("%s key: %d", name, code)
+		}
+	}
+	h.auth.agentErr = errors.New("dial tcp 10.0.0.5:5432: connection refused")
+	code, body := h.asAgent("POST", "/agent/v1/heartbeat", key, "")
+	if code != 503 || strings.Contains(fmt.Sprint(body), "10.0.0.5") {
+		t.Fatalf("store down: %d %v", code, body)
 	}
 }

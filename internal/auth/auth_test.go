@@ -18,6 +18,7 @@ type fakeStore struct {
 	sessions      map[uuid.UUID]uuid.UUID // session -> user
 	users         map[uuid.UUID][2]string // user -> email, role
 	agents        map[string]uuid.UUID
+	agentErr      error
 	mfaSecrets    map[uuid.UUID]string
 	recovery      map[string]bool // unused code hashes
 }
@@ -46,9 +47,12 @@ func (f *fakeStore) CreateSession(_ context.Context, uid uuid.UUID, _ time.Time)
 	return sid, nil
 }
 func (f *fakeStore) ActiveAgentID(_ context.Context, hash string) (uuid.UUID, error) {
+	if f.agentErr != nil {
+		return uuid.Nil, f.agentErr
+	}
 	id, ok := f.agents[hash]
 	if !ok {
-		return uuid.Nil, errors.New("no rows")
+		return uuid.Nil, ErrRevokedAgentKey
 	}
 	return id, nil
 }
@@ -147,6 +151,10 @@ func TestAgentKeys(t *testing.T) {
 	}
 	if _, err := svc.AuthenticateAgent(context.Background(), AgentKeyPrefix+"revoked"); err != ErrRevokedAgentKey {
 		t.Fatalf("unknown key: got %v", err)
+	}
+	store.agentErr = errors.New("connection refused")
+	if _, err := svc.AuthenticateAgent(context.Background(), plain); !errors.Is(err, store.agentErr) || errors.Is(err, ErrRevokedAgentKey) {
+		t.Fatalf("a failed lookup must not look like a revoked key: got %v", err)
 	}
 }
 

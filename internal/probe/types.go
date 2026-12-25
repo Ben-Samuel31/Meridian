@@ -15,6 +15,10 @@ const (
 	StatusSkip = "skip"
 )
 
+// StatusError marks a run whose agent could not run the scenario. It says
+// nothing about the API, so it never counts as a pass or a failure.
+const StatusError = "error"
+
 // TypeCentralWatch marks a target that only a CentralWatch agent on the
 // customer's side can run. It has no base URL.
 const TypeCentralWatch = "centralwatch"
@@ -116,4 +120,7 @@ type Run struct {
 	Results       []LayerResult `json:"results"`
 	IncidentID    *uuid.UUID    `json:"incident_id,omitempty"`
 	Verdict       string        `json:"verdict,omitempty"`
+	// Steps and ErrorReason are set only for runs of CentralWatch targets.
+	Steps       []ScenarioStep `json:"steps,omitempty"`
+	ErrorReason string         `json:"error_reason,omitempty"`
 }

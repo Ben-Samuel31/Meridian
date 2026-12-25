@@ -35,13 +35,12 @@ type Store interface {
 	// UpsertIncident adds the failed run to the unresolved (open or
 	// acknowledged) incident for the target and layer, or opens one.
 	// failureCount is this failure's own number on the incident. When the run
-	// is already on an incident, recorded is false, failureCount is 0 and id
-	// is uuid.Nil if a newer run has replaced it meanwhile. An incident keeps
-	// only its latest run ID, so repeating a call is safe only for the
-	// target's latest run.
+	// was already recorded, recorded is false, failureCount is 0 and id is
+	// uuid.Nil if another run has replaced it on the incident meanwhile.
 	UpsertIncident(ctx context.Context, a Attribution) (id uuid.UUID, failureCount int, recorded bool, err error)
-	// ResolveOpenIncidents resolves every open or acknowledged incident of a target.
-	ResolveOpenIncidents(ctx context.Context, targetID uuid.UUID, at time.Time)
+	// ResolveOpenIncidents resolves every open or acknowledged incident of a
+	// target after its passing run runID. Repeating a run changes nothing.
+	ResolveOpenIncidents(ctx context.Context, targetID, runID uuid.UUID, at time.Time) error
 }
 
 // Notifier sends alerts for an incident.
@@ -63,8 +62,8 @@ func NewService(store Store, notifier Notifier) *Service {
 
 // RecordFailure opens a new incident, or adds to the unresolved one for the
 // same target and layer. Alerts are only sent for a newly recorded failure,
-// so repeating the target's latest run sends none. The returned ID can be
-// uuid.Nil for such a repeat.
+// so repeating a run sends none. The returned ID can be uuid.Nil for such a
+// repeat.
 func (s *Service) RecordFailure(ctx context.Context, targetID, runID uuid.UUID, layer int) (uuid.UUID, string, error) {
 	a := s.Attribute(ctx, targetID, layer)
 	a.RunID = runID
@@ -75,9 +74,10 @@ func (s *Service) RecordFailure(ctx context.Context, targetID, runID uuid.UUID, 
 	return id, Summary(layer, a.Causes), err
 }
 
-// RecordRecovery resolves the target's open incidents after a passing run.
-func (s *Service) RecordRecovery(ctx context.Context, targetID uuid.UUID, at time.Time) {
-	s.store.ResolveOpenIncidents(ctx, targetID, at)
+// RecordRecovery resolves the target's open incidents after the passing run
+// runID. Repeating a run changes nothing.
+func (s *Service) RecordRecovery(ctx context.Context, targetID, runID uuid.UUID, at time.Time) error {
+	return s.store.ResolveOpenIncidents(ctx, targetID, runID, at)
 }
 
 // Attribute ranks the likely causes of a failure of targetID at layer.

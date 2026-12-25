@@ -40,7 +40,9 @@ type Store interface {
 	ActiveSessionUser(ctx context.Context, sessionID, userID uuid.UUID) (email, role string, err error)
 	TouchSession(ctx context.Context, sessionID uuid.UUID)
 	CreateSession(ctx context.Context, userID uuid.UUID, expiresAt time.Time) (uuid.UUID, error)
-	// ActiveAgentID finds an unrevoked private agent by its key hash.
+	// ActiveAgentID finds an unrevoked private agent by its key hash. It
+	// returns ErrRevokedAgentKey when there is none; any other error means the
+	// lookup itself failed.
 	ActiveAgentID(ctx context.Context, keyHash string) (uuid.UUID, error)
 	// EnabledMFASecret returns the encrypted TOTP secret of a user with MFA on.
 	EnabledMFASecret(ctx context.Context, userID uuid.UUID) (string, error)
@@ -107,17 +109,15 @@ func (s *Service) Authenticate(ctx context.Context, header string) (Actor, error
 	return Actor{ID: claims.UserID, Email: email, Role: role, SessionID: claims.SessionID}, nil
 }
 
-// AuthenticateAgent resolves an X-Meridian-Agent-Key header to an agent ID.
+// AuthenticateAgent resolves an X-Meridian-Agent-Key header to an agent ID. An
+// error other than ErrInvalidAgentKey and ErrRevokedAgentKey says nothing about
+// the key.
 func (s *Service) AuthenticateAgent(ctx context.Context, header string) (uuid.UUID, error) {
 	key := strings.TrimSpace(header)
 	if !strings.HasPrefix(key, AgentKeyPrefix) {
 		return uuid.Nil, ErrInvalidAgentKey
 	}
-	id, err := s.store.ActiveAgentID(ctx, HashToken(key))
-	if err != nil {
-		return uuid.Nil, ErrRevokedAgentKey
-	}
-	return id, nil
+	return s.store.ActiveAgentID(ctx, HashToken(key))
 }
 
 // StartSession records a new session for a user and returns its signed token.

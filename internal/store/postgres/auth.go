@@ -2,9 +2,11 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/meridian-observability/meridian/internal/auth"
 	"github.com/meridian-observability/meridian/internal/store"
@@ -46,6 +48,9 @@ func (s *Store) CreateSession(ctx context.Context, userID uuid.UUID, expiresAt t
 func (s *Store) ActiveAgentID(ctx context.Context, keyHash string) (uuid.UUID, error) {
 	var id uuid.UUID
 	err := s.pg.QueryRow(ctx, `SELECT id FROM agents WHERE key_hash=$1 AND revoked_at IS NULL`, keyHash).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, auth.ErrRevokedAgentKey
+	}
 	return id, err
 }
 
