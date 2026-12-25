@@ -9,6 +9,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+
+	"github.com/meridian-observability/meridian/internal/probe"
 )
 
 type WorkflowStep struct {
@@ -54,6 +56,15 @@ func (s *Server) createWorkflow(c *gin.Context) {
 			return
 		}
 	}
+	t, err := s.target(c, tid)
+	if err != nil {
+		c.JSON(500, gin.H{"error": "could not save workflow"})
+		return
+	}
+	if t.Type == probe.TypeCentralWatch {
+		c.JSON(400, gin.H{"error": "workflows cannot run against a CentralWatch target"})
+		return
+	}
 	steps, _ := json.Marshal(in.Steps)
 	id, err := s.db.CreateWorkflow(c, tid, strings.TrimSpace(in.Name), steps)
 	if err != nil {
@@ -98,6 +109,10 @@ func (s *Server) runWorkflow(c *gin.Context) {
 	t, err := s.target(c, tid)
 	if err != nil {
 		c.JSON(404, gin.H{"error": "target not found"})
+		return
+	}
+	if t.Type == probe.TypeCentralWatch {
+		c.JSON(409, gin.H{"error": probe.ErrAgentOnly.Error()})
 		return
 	}
 	started := time.Now().UTC()

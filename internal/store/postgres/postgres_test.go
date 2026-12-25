@@ -527,6 +527,38 @@ func TestSameRunIsCountedOnce(t *testing.T) {
 	repeat()
 }
 
+func TestScheduledTargetsSkipCentralWatch(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	cw := must(s.CreateTarget(ctx, "Checkout", "", probe.TypeCentralWatch))
+	// A restart re-runs every migration with this row stored.
+	check(t, s.Migrate(ctx))
+	if _, _, err := s.SetSchedule(ctx, cw.ID, 60); err != nil {
+		t.Fatal(err)
+	}
+	if got := must(s.ScheduledTargets(ctx)); len(got) != 0 {
+		t.Fatalf("scheduled: %+v", got)
+	}
+
+	// agent_id names a live agent only.
+	agent := must(s.CreateAgent(ctx, "cw", "cw-hash"))
+	must(s.AssignAgent(ctx, cw.ID, &agent))
+	if got := must(s.Target(ctx, cw.ID)); got.AgentID == nil || *got.AgentID != agent {
+		t.Fatalf("assigned: %+v", got)
+	}
+	if list := must(s.ListTargets(ctx)); len(list) != 1 || list[0].AgentID == nil {
+		t.Fatalf("list: %+v", list)
+	}
+	must(s.RevokeAgent(ctx, agent))
+	if got := must(s.Target(ctx, cw.ID)); got.AgentID != nil {
+		t.Fatalf("revoked agent: %+v", got)
+	}
+	// Revoking leaves the assignment itself in place.
+	if _, agentID, err := s.SetSchedule(ctx, cw.ID, 60); err != nil || agentID == nil {
+		t.Fatalf("SetSchedule: %v %v", agentID, err)
+	}
+}
+
 func TestMigrationMergesDuplicateIncidents(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(ctx, testdb.Postgres(t))

@@ -15,6 +15,10 @@ const (
 	StatusSkip = "skip"
 )
 
+// TypeCentralWatch marks a target that only a CentralWatch agent on the
+// customer's side can run. It has no base URL.
+const TypeCentralWatch = "centralwatch"
+
 // Target is a monitored API.
 type Target struct {
 	ID                      uuid.UUID `json:"id"`
@@ -23,6 +27,8 @@ type Target struct {
 	Type                    string    `json:"type"`
 	ScheduleIntervalSeconds int       `json:"schedule_interval_seconds"`
 	CreatedAt               time.Time `json:"created_at"`
+	// AgentID is the assigned agent, omitted once that agent is revoked.
+	AgentID *uuid.UUID `json:"agent_id,omitempty"`
 }
 
 // Config is a target's probe configuration. It is stored in MongoDB, so it
@@ -37,6 +43,14 @@ type Config struct {
 	L4 struct {
 		Assertions []Assertion `bson:"assertions" json:"assertions"`
 	} `bson:"l4" json:"l4"`
+	CentralWatch *CentralWatchConfig `bson:"centralwatch,omitempty" json:"centralwatch,omitempty"`
+}
+
+// CentralWatchConfig names the scenario a CentralWatch agent runs.
+type CentralWatchConfig struct {
+	Service     string `bson:"service" json:"service"`
+	Scenario    string `bson:"scenario" json:"scenario"`
+	Environment string `bson:"environment" json:"environment"`
 }
 
 // AuthConfig configures the L2 authentication check.
