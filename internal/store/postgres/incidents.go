@@ -3,9 +3,11 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/meridian-observability/meridian/internal/alert"
 	"github.com/meridian-observability/meridian/internal/incident"
@@ -55,10 +57,28 @@ SELECT COUNT(*) FILTER (WHERE overall_status='fail'), COUNT(*) FROM (
 	return e, err
 }
 
-// TouchOpenIncident implements incident.Store.
-func (s *Store) TouchOpenIncident(ctx context.Context, a incident.Attribution) (int64, error) {
-	tag, err := s.pg.Exec(ctx, `UPDATE incidents SET run_id=$1,attributed_to=$2,nearest_deploy_id=$3,deploy_delta_mins=$4,causes=$5,last_seen_at=now(),failure_count=failure_count+1 WHERE target_id=$6 AND failed_layer=$7 AND status='open'`, a.RunID, a.Class, a.DeployID, a.DeployDeltaMins, causesJSON(a.Causes), a.TargetID, a.Layer)
-	return tag.RowsAffected(), err
+// UpsertIncident implements incident.Store.
+func (s *Store) UpsertIncident(ctx context.Context, a incident.Attribution) (uuid.UUID, int, bool, error) {
+	var id uuid.UUID
+	var count int
+	err := s.pg.QueryRow(ctx, `
+INSERT INTO incidents(target_id,run_id,failed_layer,attributed_to,nearest_deploy_id,deploy_delta_mins,causes)
+SELECT $1::uuid,$2::uuid,$3::int,$4::text,$5::uuid,$6::int,$7::jsonb
+ WHERE NOT EXISTS (SELECT 1 FROM incidents WHERE run_id=$2::uuid)
+ON CONFLICT (target_id, failed_layer) WHERE status IN ('open','acknowledged')
+DO UPDATE SET run_id=EXCLUDED.run_id, attributed_to=EXCLUDED.attributed_to,
+  nearest_deploy_id=EXCLUDED.nearest_deploy_id, deploy_delta_mins=EXCLUDED.deploy_delta_mins,
+  causes=EXCLUDED.causes, last_seen_at=now(), failure_count=incidents.failure_count+1
+  WHERE incidents.run_id <> EXCLUDED.run_id
+RETURNING id, failure_count`, a.TargetID, a.RunID, a.Layer, a.Class, a.DeployID, a.DeployDeltaMins, causesJSON(a.Causes)).Scan(&id, &count)
+	if errors.Is(err, pgx.ErrNoRows) { // this run is already on an incident
+		err = s.pg.QueryRow(ctx, `SELECT id FROM incidents WHERE run_id=$1`, a.RunID).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) { // and a newer run has replaced it since
+			return uuid.Nil, 0, false, nil
+		}
+		return id, 0, false, err
+	}
+	return id, count, err == nil, err
 }
 
 // causesJSON encodes causes for the causes column; nil becomes [].
@@ -68,20 +88,6 @@ func causesJSON(causes []incident.Cause) []byte {
 	}
 	b, _ := json.Marshal(causes)
 	return b
-}
-
-// LatestOpenIncident implements incident.Store.
-func (s *Store) LatestOpenIncident(ctx context.Context, targetID uuid.UUID, layer int) (uuid.UUID, error) {
-	var id uuid.UUID
-	err := s.pg.QueryRow(ctx, `SELECT id FROM incidents WHERE target_id=$1 AND failed_layer=$2 AND status='open' ORDER BY last_seen_at DESC LIMIT 1`, targetID, layer).Scan(&id)
-	return id, err
-}
-
-// CreateIncident implements incident.Store.
-func (s *Store) CreateIncident(ctx context.Context, a incident.Attribution) (uuid.UUID, error) {
-	var id uuid.UUID
-	err := s.pg.QueryRow(ctx, `INSERT INTO incidents(target_id,run_id,failed_layer,attributed_to,nearest_deploy_id,deploy_delta_mins,causes,created_at,first_seen_at,last_seen_at,failure_count) VALUES($1,$2,$3,$4,$5,$6,$7,now(),now(),now(),1) RETURNING id`, a.TargetID, a.RunID, a.Layer, a.Class, a.DeployID, a.DeployDeltaMins, causesJSON(a.Causes)).Scan(&id)
-	return id, err
 }
 
 // ResolveOpenIncidents implements incident.Store.
@@ -118,14 +124,6 @@ func (s *Store) AcknowledgeIncident(ctx context.Context, id uuid.UUID, owner, no
 func (s *Store) ResolveIncident(ctx context.Context, id uuid.UUID, note string) (int64, error) {
 	tag, err := s.pg.Exec(ctx, `UPDATE incidents SET status='resolved',resolved_at=now(),resolution_note=$1 WHERE id=$2 AND status IN ('open','acknowledged')`, note, id)
 	return tag.RowsAffected(), err
-}
-
-// IncidentFailureCount implements alert.Store.
-func (s *Store) IncidentFailureCount(ctx context.Context, incidentID uuid.UUID) (uuid.UUID, int, error) {
-	var targetID uuid.UUID
-	var count int
-	err := s.pg.QueryRow(ctx, `SELECT target_id,failure_count FROM incidents WHERE id=$1`, incidentID).Scan(&targetID, &count)
-	return targetID, count, err
 }
 
 // RulesForFailure implements alert.Store.

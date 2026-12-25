@@ -34,8 +34,6 @@ type Delivery struct {
 
 // Store is the persistence the dispatcher needs.
 type Store interface {
-	// IncidentFailureCount returns an incident's target and consecutive failure count.
-	IncidentFailureCount(ctx context.Context, incidentID uuid.UUID) (targetID uuid.UUID, count int, err error)
 	// RulesForFailure returns enabled rules on targetID whose threshold equals count.
 	RulesForFailure(ctx context.Context, targetID uuid.UUID, count int) ([]Rule, error)
 	Rule(ctx context.Context, id uuid.UUID) (Rule, error)
@@ -64,14 +62,12 @@ func NewDispatcher(store Store, client *http.Client, cipher WebhookCipher, maile
 // seconds before the next.
 const maxAttempts = 3
 
-// Dispatch notifies every enabled rule whose failure threshold the incident
-// has just reached. Deliveries run in the background and never block the probe.
-func (d *Dispatcher) Dispatch(ctx context.Context, incidentID uuid.UUID) {
-	targetID, count, err := d.store.IncidentFailureCount(ctx, incidentID)
-	if err != nil {
-		return
-	}
-	rules, err := d.store.RulesForFailure(ctx, targetID, count)
+// Dispatch notifies every enabled rule whose failure threshold this failure
+// has just reached. failureCount is the failure's own number on the incident:
+// reading it back later would miss thresholds when failures overlap.
+// Deliveries run in the background and never block the probe.
+func (d *Dispatcher) Dispatch(ctx context.Context, incidentID, targetID uuid.UUID, failureCount int) {
+	rules, err := d.store.RulesForFailure(ctx, targetID, failureCount)
 	if err != nil {
 		return
 	}
@@ -80,16 +76,16 @@ func (d *Dispatcher) Dispatch(ctx context.Context, incidentID uuid.UUID) {
 		if err != nil {
 			continue
 		}
-		message := fmt.Sprintf("Meridian alert: %s has failed %d consecutive times. Open Meridian to investigate.", rule.Name, count)
+		message := fmt.Sprintf("Meridian alert: %s has failed %d consecutive times. Open Meridian to investigate.", rule.Name, failureCount)
 		body, _ := json.Marshal(map[string]any{
-			"text": message, "incident_id": incidentID, "failure_count": count,
+			"text": message, "incident_id": incidentID, "failure_count": failureCount,
 			"@type": "MessageCard", "@context": "https://schema.org/extensions", "summary": message,
 			"themeColor": "E85D75", "title": "Meridian API alert",
-			"sections": []map[string]any{{"facts": []map[string]any{{"name": "Rule", "value": rule.Name}, {"name": "Consecutive failures", "value": strconv.Itoa(count)}, {"name": "Incident", "value": incidentID.String()}}}},
+			"sections": []map[string]any{{"facts": []map[string]any{{"name": "Rule", "value": rule.Name}, {"name": "Consecutive failures", "value": strconv.Itoa(failureCount)}, {"name": "Incident", "value": incidentID.String()}}}},
 		})
 		go d.deliverWebhook(context.Background(), rule.ID, &incidentID, webhook, body)
 		if rule.EmailTo != nil && strings.TrimSpace(*rule.EmailTo) != "" {
-			go d.deliverEmail(context.Background(), rule.ID, &incidentID, rule.Name, count, *rule.EmailTo)
+			go d.deliverEmail(context.Background(), rule.ID, &incidentID, rule.Name, failureCount, *rule.EmailTo)
 		}
 	}
 }
