@@ -471,6 +471,9 @@ func TestAPIIntegration(t *testing.T) {
 		t.Fatalf("resend: %s, want %s", again, failedID)
 	}
 	report(scenarioPass, 200) // a late resend must not resolve the incident
+	latePass := scenarioRun("pass")
+	latePass["started_at"], latePass["finished_at"] = scenarioPass["started_at"], scenarioPass["finished_at"]
+	report(latePass, 201) // nor must a pass that arrives late for the first time
 	report(scenarioRun("error"), 201)
 	got := cwIncident()
 	cause := obj(list(got["causes"])[0])
@@ -480,6 +483,14 @@ func TestAPIIntegration(t *testing.T) {
 	storedRun := obj(api.call("GET", "/runs/"+failedID, admin, nil, 200))
 	if steps := list(storedRun["steps"]); len(steps) != 2 || obj(steps[0])["setup"] != true || obj(steps[1])["name"] != "Create order" || obj(list(obj(steps[1])["checks"])[0])["message"] != "expected 201" || len(list(storedRun["results"])) != 4 {
 		t.Fatalf("scenario run: %v", storedRun)
+	}
+	// An older failure that arrives late counts; the newer one resent does not.
+	lateFail := scenarioRun("fail")
+	lateFail["started_at"], lateFail["finished_at"] = scenarioPass["started_at"], scenarioPass["finished_at"]
+	report(lateFail, 201)
+	report(scenarioFail, 200)
+	if got := cwIncident(); got["status"] != "open" || got["failure_count"] != float64(2) {
+		t.Fatalf("late failure and resend: %v", got)
 	}
 	report(scenarioRun("pass"), 201)
 	if got := cwIncident(); got["status"] != "resolved" {

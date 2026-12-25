@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -150,6 +151,7 @@ type fakeAuth struct {
 	tokens   map[string]auth.APIToken // token hash -> token
 	sessions map[uuid.UUID][2]string  // session -> email, role
 	agents   map[string]uuid.UUID     // key hash -> agent
+	agentErr error
 }
 
 func (f *fakeAuth) ActiveAPIToken(_ context.Context, hash string) (auth.APIToken, error) {
@@ -172,9 +174,12 @@ func (f *fakeAuth) CreateSession(context.Context, uuid.UUID, time.Time) (uuid.UU
 	return uuid.New(), nil
 }
 func (f *fakeAuth) ActiveAgentID(_ context.Context, hash string) (uuid.UUID, error) {
+	if f.agentErr != nil {
+		return uuid.Nil, f.agentErr
+	}
 	id, ok := f.agents[hash]
 	if !ok {
-		return uuid.Nil, errors.New("no rows")
+		return uuid.Nil, auth.ErrRevokedAgentKey
 	}
 	return id, nil
 }
@@ -690,6 +695,9 @@ func TestScenarioRunValidation(t *testing.T) {
 		"201 steps":                {map[string]any{"steps": steps(201, fail)}, 400},
 		"long step message":        {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"message": tooLong}))}, 400},
 		"long check message":       {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"checks": checkSaying(tooLong)}))}, 400},
+		"long step name":           {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"name": tooLong}))}, 400},
+		"long check kind":          {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"checks": []any{map[string]any{"kind": tooLong}}}))}, 400},
+		"1,000-character names":    {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"name": atLimit, "checks": []any{map[string]any{"kind": atLimit}}}))}, 201},
 		"200 steps":                {map[string]any{"steps": steps(200, fail)}, 201},
 		"1,000-character messages": {map[string]any{"steps": steps(1, scenarioStep("fail", map[string]any{"message": atLimit, "checks": checkSaying(atLimit)}))}, 201},
 		"pass":                     {map[string]any{"outcome": "pass", "steps": steps(1, pass)}, 201},
@@ -784,5 +792,20 @@ func TestErrorRunLooksNeitherHealthyNorFailing(t *testing.T) {
 	}
 	if got := body["targets"].([]any)[0].(map[string]any)["latest_status"]; got != "error" {
 		t.Fatalf("latest_status %v", got)
+	}
+}
+
+func TestAgentAuthTellsAnOutageFromABadKey(t *testing.T) {
+	h := newHarness(t)
+	_, key := h.agent()
+	for name, bad := range map[string]string{"missing": "", "malformed": "nope", "unknown or revoked": auth.AgentKeyPrefix + "gone"} {
+		if code, _ := h.asAgent("POST", "/agent/v1/heartbeat", bad, ""); code != 401 {
+			t.Errorf("%s key: %d", name, code)
+		}
+	}
+	h.auth.agentErr = errors.New("dial tcp 10.0.0.5:5432: connection refused")
+	code, body := h.asAgent("POST", "/agent/v1/heartbeat", key, "")
+	if code != 503 || strings.Contains(fmt.Sprint(body), "10.0.0.5") {
+		t.Fatalf("store down: %d %v", code, body)
 	}
 }

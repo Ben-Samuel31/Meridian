@@ -307,10 +307,9 @@ Task 3 replaces the fixed "deployment in the last 30 minutes" rule with
   index exists.
 - **Acknowledged incidents absorb repeat failures.** They keep their status
   and owner. Before, a repeat failure opened a second incident beside them.
-- **Repeating is safe only for the latest run.** An incident stores only its
-  latest run ID. Recording that run again counts and alerts nothing; recording
-  an older run again would count it twice, or open a new incident if the first
-  one is resolved.
+- **Repeating is safe.** An incident stores only its latest run ID, so the run
+  itself carries a marker, `incident_recorded_at` (migration 005), set in the
+  statement that counts it. Recording a run again counts and alerts nothing.
 
 ## D17. CentralWatch targets are run only by an agent
 
@@ -341,13 +340,20 @@ Task 3 replaces the fixed "deployment in the last 30 minutes" rule with
   resend repeats only the incident step. `RecordRecovery` now returns its error
   for this reason. Scenario runs of one target are handled one at a time within
   a server process.
-- **A late resend changes no incident.** The step is skipped when another pass
-  or fail run of the target finished at the same time or later. A tie counts as
-  newer because an incident keeps only its latest run (D16): repeating the step
-  could count and alert one failure twice. A first delivery always updates
-  incidents, so an agent whose clock is behind cannot hide an outage.
+- **Each run changes incidents once, whatever order results arrive in.** The
+  step and its marker (D16) are one statement, so a crash leaves both or
+  neither, and a resend makes up for a missing step only.
+- **A superseded run changes no incident, except a failure's first delivery.**
+  A run is superseded when another pass or fail run of the target finished at
+  the same time or later. A late pass must not resolve the incident of a newer
+  failure. A failure delivered late for the first time still opens an incident
+  or counts, so a slow clock or a delayed result cannot hide an outage; the next
+  pass resolves it.
 - **Clock correction.** A finish time more than one minute ahead of the server
-  becomes the server's time, and the run keeps its duration.
+  becomes the server's time, and the run keeps its duration. A run that took
+  over five minutes longer than its steps has a wrong start time, which becomes
+  the finish time minus the steps' durations. Stored as sent, a start years ago
+  would let the next cleanup delete the run and its incident.
 - **`error` is a third run status.** Uptime, SLO, trend and attribution queries
   skip it. As a target's latest run it is reported as `error`, and the dashboard
   shows the target as neither healthy nor failing.

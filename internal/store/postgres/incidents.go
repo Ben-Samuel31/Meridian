@@ -57,21 +57,29 @@ SELECT COUNT(*) FILTER (WHERE overall_status='fail'), COUNT(*) FROM (
 	return e, err
 }
 
+// markRecorded starts a statement that changes incidents for the run in $1. It
+// yields no row when the run was already recorded; a concurrent repeat waits
+// for the first and then finds none either.
+const markRecorded = `
+WITH marked AS (
+  UPDATE probe_runs SET incident_recorded_at=now()
+   WHERE id=$1::uuid AND incident_recorded_at IS NULL RETURNING id)`
+
 // UpsertIncident implements incident.Store.
 func (s *Store) UpsertIncident(ctx context.Context, a incident.Attribution) (uuid.UUID, int, bool, error) {
 	var id uuid.UUID
 	var count int
-	err := s.pg.QueryRow(ctx, `
+	err := s.pg.QueryRow(ctx, markRecorded+`
 INSERT INTO incidents(target_id,run_id,failed_layer,attributed_to,nearest_deploy_id,deploy_delta_mins,causes)
-SELECT $1::uuid,$2::uuid,$3::int,$4::text,$5::uuid,$6::int,$7::jsonb
- WHERE NOT EXISTS (SELECT 1 FROM incidents WHERE run_id=$2::uuid)
+SELECT $2::uuid,marked.id,$3::int,$4::text,$5::uuid,$6::int,$7::jsonb FROM marked
+ WHERE NOT EXISTS (SELECT 1 FROM incidents WHERE run_id=$1::uuid)
 ON CONFLICT (target_id, failed_layer) WHERE status IN ('open','acknowledged')
 DO UPDATE SET run_id=EXCLUDED.run_id, attributed_to=EXCLUDED.attributed_to,
   nearest_deploy_id=EXCLUDED.nearest_deploy_id, deploy_delta_mins=EXCLUDED.deploy_delta_mins,
   causes=EXCLUDED.causes, last_seen_at=now(), failure_count=incidents.failure_count+1
   WHERE incidents.run_id <> EXCLUDED.run_id
-RETURNING id, failure_count`, a.TargetID, a.RunID, a.Layer, a.Class, a.DeployID, a.DeployDeltaMins, causesJSON(a.Causes)).Scan(&id, &count)
-	if errors.Is(err, pgx.ErrNoRows) { // this run is already on an incident
+RETURNING id, failure_count`, a.RunID, a.TargetID, a.Layer, a.Class, a.DeployID, a.DeployDeltaMins, causesJSON(a.Causes)).Scan(&id, &count)
+	if errors.Is(err, pgx.ErrNoRows) { // this run is already recorded
 		err = s.pg.QueryRow(ctx, `SELECT id FROM incidents WHERE run_id=$1`, a.RunID).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) { // and a newer run has replaced it since
 			return uuid.Nil, 0, false, nil
@@ -91,8 +99,13 @@ func causesJSON(causes []incident.Cause) []byte {
 }
 
 // ResolveOpenIncidents implements incident.Store.
-func (s *Store) ResolveOpenIncidents(ctx context.Context, targetID uuid.UUID, at time.Time) error {
-	_, err := s.pg.Exec(ctx, `UPDATE incidents SET status='resolved',resolved_at=$1,last_seen_at=$1 WHERE target_id=$2 AND status IN ('open','acknowledged')`, at, targetID)
+func (s *Store) ResolveOpenIncidents(ctx context.Context, targetID, runID uuid.UUID, at time.Time) error {
+	// GREATEST: an agent's clock can be slow.
+	_, err := s.pg.Exec(ctx, markRecorded+`
+UPDATE incidents SET status='resolved',
+  resolved_at=GREATEST(first_seen_at,$3::timestamptz),
+  last_seen_at=GREATEST(last_seen_at,$3::timestamptz)
+  FROM marked WHERE target_id=$2::uuid AND status IN ('open','acknowledged')`, runID, targetID, at)
 	return err
 }
 

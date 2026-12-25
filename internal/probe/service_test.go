@@ -91,17 +91,34 @@ type fakeIncidents struct {
 	recoveries      int
 	alreadyRecorded bool
 	err             error
+	done            map[uuid.UUID]bool // runs whose step succeeded
 }
 
-func (f *fakeIncidents) RecordFailure(_ context.Context, _, _ uuid.UUID, layer int) (uuid.UUID, string, error) {
-	f.failures = append(f.failures, layer)
+// first marks a run's step as done and reports whether it was not done before.
+func (f *fakeIncidents) first(runID uuid.UUID) bool {
+	if f.done[runID] {
+		return false
+	}
+	if f.done == nil {
+		f.done = map[uuid.UUID]bool{}
+	}
+	f.done[runID] = f.err == nil
+	return true
+}
+
+func (f *fakeIncidents) RecordFailure(_ context.Context, _, runID uuid.UUID, layer int) (uuid.UUID, string, error) {
+	if f.first(runID) {
+		f.failures = append(f.failures, layer)
+	}
 	if f.alreadyRecorded {
 		return uuid.Nil, "deploy_regression", f.err
 	}
 	return uuid.New(), "deploy_regression", f.err
 }
-func (f *fakeIncidents) RecordRecovery(context.Context, uuid.UUID, time.Time) error {
-	f.recoveries++
+func (f *fakeIncidents) RecordRecovery(_ context.Context, _, runID uuid.UUID, _ time.Time) error {
+	if f.first(runID) {
+		f.recoveries++
+	}
 	return f.err
 }
 

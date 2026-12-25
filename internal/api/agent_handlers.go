@@ -194,9 +194,9 @@ func (s *Server) agentRun(c *gin.Context) {
 
 // Limits of POST /agent/v1/scenario-runs.
 const (
-	maxScenarioBody    = 1 << 20
-	maxScenarioSteps   = 200
-	maxScenarioMessage = 1000 // characters
+	maxScenarioBody  = 1 << 20
+	maxScenarioSteps = 200
+	maxScenarioText  = 1000 // characters
 )
 
 // scenarioRunBody is the body of POST /agent/v1/scenario-runs. Unknown fields
@@ -240,7 +240,7 @@ func (b *scenarioRunBody) problem() string {
 	if len(b.Steps) > maxScenarioSteps {
 		return fmt.Sprintf("a run can have at most %d steps", maxScenarioSteps)
 	}
-	messages, failed := []string{b.ErrorReason}, false
+	texts, failed := []string{b.ErrorReason}, false
 	for _, step := range b.Steps {
 		if step.Status != probe.StatusPass && step.Status != probe.StatusFail {
 			return "every step status must be pass or fail"
@@ -249,14 +249,14 @@ func (b *scenarioRunBody) problem() string {
 			return "every duration_ms must be between 0 and 2147483647"
 		}
 		failed = failed || step.Status == probe.StatusFail
-		messages = append(messages, step.Message)
+		texts = append(texts, step.Name, step.Message)
 		for _, check := range step.Checks {
-			messages = append(messages, check.Message)
+			texts = append(texts, check.Kind, check.Message)
 		}
 	}
-	for _, message := range messages {
-		if utf8.RuneCountInString(message) > maxScenarioMessage {
-			return fmt.Sprintf("messages and error_reason can have at most %d characters", maxScenarioMessage)
+	for _, text := range texts {
+		if utf8.RuneCountInString(text) > maxScenarioText {
+			return fmt.Sprintf("step names, check kinds, messages and error_reason can have at most %d characters", maxScenarioText)
 		}
 	}
 	switch b.Outcome {

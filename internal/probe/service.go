@@ -44,7 +44,7 @@ type ConfigStore interface {
 // Incidents is told about failed and recovered runs (incident.Service).
 type Incidents interface {
 	RecordFailure(ctx context.Context, targetID, runID uuid.UUID, layer int) (uuid.UUID, string, error)
-	RecordRecovery(ctx context.Context, targetID uuid.UUID, at time.Time) error
+	RecordRecovery(ctx context.Context, targetID, runID uuid.UUID, at time.Time) error
 }
 
 // Runner runs the four probe layers against a target (Engine).
@@ -117,7 +117,7 @@ func (s *Service) Execute(ctx context.Context, targetID uuid.UUID, trigger strin
 			}
 		}
 	} else {
-		_ = s.incidents.RecordRecovery(ctx, targetID, finished)
+		_ = s.incidents.RecordRecovery(ctx, targetID, runID, finished)
 	}
 	return out, nil
 }
@@ -155,7 +155,7 @@ func (s *Service) RecordAgentRun(ctx context.Context, in AgentRun) (uuid.UUID, e
 			_, _, _ = s.incidents.RecordFailure(ctx, in.TargetID, runID, layer)
 		}
 	} else {
-		_ = s.incidents.RecordRecovery(ctx, in.TargetID, in.FinishedAt)
+		_ = s.incidents.RecordRecovery(ctx, in.TargetID, runID, in.FinishedAt)
 	}
 	return runID, nil
 }
@@ -164,20 +164,31 @@ func (s *Service) RecordAgentRun(ctx context.Context, in AgentRun) (uuid.UUID, e
 // its timestamps are corrected.
 const maxClockLead = time.Minute
 
+// maxStepGap is how much longer than its steps a scenario run may take, for
+// waits between them, before its start time is taken to be wrong.
+const maxStepGap = 5 * time.Minute
+
 // RecordScenarioRun stores a scenario run and updates incidents. created is
 // false when the run was already stored. An error means the agent must resend
 // the run: the stored run is then used, and its incident step is repeated
-// unless a newer run has superseded it. The caller checks the assignment, the
-// target type and the content.
+// unless it was done or a newer run has superseded it. The caller checks the
+// assignment, the target type and the content.
 func (s *Service) RecordScenarioRun(ctx context.Context, in ScenarioRun) (id uuid.UUID, created bool, err error) {
-	// A resend that overlaps a newer run of its target could pass the check
-	// below and then count its failure twice.
+	// A pass that overlaps a newer failure of its target could get through the
+	// check below and then resolve that failure's incident.
 	// shortcut: one process only, use a database lock if Meridian runs several.
 	lock, _ := s.scenarioLocks.LoadOrStore(in.TargetID, &sync.Mutex{})
 	lock.(*sync.Mutex).Lock()
 	defer lock.(*sync.Mutex).Unlock()
 
+	var inSteps time.Duration
+	for _, step := range in.Steps {
+		inSteps += time.Duration(step.DurationMS) * time.Millisecond
+	}
 	took := max(in.FinishedAt.Sub(in.StartedAt), 0)
+	if took > inSteps+maxStepGap { // the clock jumped during the run
+		took = inSteps
+	}
 	if now := s.now(); in.FinishedAt.Sub(now) > maxClockLead {
 		in.FinishedAt = now
 	}
@@ -191,14 +202,18 @@ func (s *Service) RecordScenarioRun(ctx context.Context, in ScenarioRun) (id uui
 		return uuid.Nil, false, ErrSaveRun
 	}
 	run := Run{OverallStatus: in.Outcome, FinishedAt: in.FinishedAt, Results: results}
-	if !created {
+	// A failure delivered late for the first time still counts, so that no
+	// outage is hidden.
+	if !created || in.Outcome == StatusPass {
 		newer, err := s.runs.HasNewerRun(ctx, id)
 		if err != nil {
-			return id, false, ErrSaveIncident
+			return id, created, ErrSaveIncident
 		}
 		if newer {
-			return id, false, nil
+			return id, created, nil
 		}
+	}
+	if !created {
 		if run, err = s.runs.Run(ctx, id); err != nil {
 			return id, false, ErrSaveIncident
 		}
@@ -211,7 +226,7 @@ func (s *Service) RecordScenarioRun(ctx context.Context, in ScenarioRun) (id uui
 		}
 		_, _, err = s.incidents.RecordFailure(ctx, in.TargetID, id, layer)
 	case StatusPass:
-		err = s.incidents.RecordRecovery(ctx, in.TargetID, run.FinishedAt)
+		err = s.incidents.RecordRecovery(ctx, in.TargetID, id, run.FinishedAt)
 	}
 	if err != nil {
 		return id, created, ErrSaveIncident

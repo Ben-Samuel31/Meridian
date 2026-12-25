@@ -15,6 +15,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/meridian-observability/meridian/internal/alert"
+	"github.com/meridian-observability/meridian/internal/auth"
 	"github.com/meridian-observability/meridian/internal/incident"
 	"github.com/meridian-observability/meridian/internal/probe"
 	"github.com/meridian-observability/meridian/internal/store"
@@ -407,7 +408,8 @@ func TestDeploymentsAndIncidents(t *testing.T) {
 
 	run = must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
 	second := newIncident(t, s, incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 1, Class: "network"})
-	check(t, s.ResolveOpenIncidents(ctx, tg.ID, time.Now()))
+	pass := must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
+	check(t, s.ResolveOpenIncidents(ctx, tg.ID, pass, time.Now()))
 	for _, i := range must(s.ListIncidents(ctx)) {
 		if i.Status != "resolved" {
 			t.Fatalf("ResolveOpenIncidents should resolve %v: %+v", second, i)
@@ -525,6 +527,57 @@ func TestSameRunIsCountedOnce(t *testing.T) {
 		t.Fatal("resolve")
 	}
 	repeat()
+}
+
+func TestEachRunChangesIncidentsOnce(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	target := scenarioTarget(t, s, "Checkout")
+	now := time.Now()
+	failure := func(at time.Time) incident.Attribution {
+		return incident.Attribution{TargetID: target, RunID: insertScenario(t, s, scenarioRun(target, "fail", at), true), Layer: 3, Class: "contract"}
+	}
+	// An incident step that fails leaves no marker, so a resend can repeat it.
+	newer := failure(now)
+	broken, noDeploy := newer, uuid.New()
+	broken.DeployID = &noDeploy
+	if _, _, _, err := s.UpsertIncident(ctx, broken); err == nil {
+		t.Fatal("an unknown deployment must be refused")
+	}
+	id := newIncident(t, s, newer)
+	// An older failure takes over the incident; the newer one is not counted again.
+	newIncident(t, s, failure(now.Add(-time.Second)))
+	if _, count, recorded, err := s.UpsertIncident(ctx, newer); err != nil || recorded || count != 0 {
+		t.Fatalf("repeat: count=%d recorded=%v err=%v", count, recorded, err)
+	}
+	if list := must(s.ListIncidents(ctx)); len(list) != 1 || list[0].ID != id || list[0].FailureCount != 2 {
+		t.Fatalf("ListIncidents: %+v", list)
+	}
+	// A repeated pass does not resolve an incident opened after it was recorded.
+	pass := insertScenario(t, s, scenarioRun(target, "pass", now), true)
+	check(t, s.ResolveOpenIncidents(ctx, target, pass, now))
+	second := newIncident(t, s, failure(now))
+	check(t, s.ResolveOpenIncidents(ctx, target, pass, now))
+	for _, i := range must(s.ListIncidents(ctx)) {
+		if want := map[bool]string{true: "open", false: "resolved"}[i.ID == second]; i.Status != want {
+			t.Fatalf("incident %v is %s, want %s", i.ID, i.Status, want)
+		}
+	}
+}
+
+func TestSlowClockDoesNotMoveIncidentTimesBack(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	target := scenarioTarget(t, s, "Checkout")
+	hourAgo := time.Now().Add(-time.Hour)
+	newIncident(t, s, incident.Attribution{TargetID: target, RunID: insertScenario(t, s, scenarioRun(target, "fail", hourAgo), true), Layer: 3, Class: "contract"})
+	before := must(s.ListIncidents(ctx))[0]
+	pass := insertScenario(t, s, scenarioRun(target, "pass", hourAgo.Add(time.Minute)), true)
+	check(t, s.ResolveOpenIncidents(ctx, target, pass, hourAgo.Add(time.Minute)))
+	got := must(s.ListIncidents(ctx))[0]
+	if got.Status != "resolved" || got.ResolvedAt == nil || !got.ResolvedAt.Equal(got.FirstSeenAt) || !got.LastSeenAt.Equal(before.LastSeenAt) {
+		t.Fatalf("before %+v, resolved %+v", before, got)
+	}
 }
 
 func TestScheduledTargetsSkipCentralWatch(t *testing.T) {
@@ -725,8 +778,15 @@ func TestAgentsAndWorkflows(t *testing.T) {
 	if n := must(s.RevokeAgent(ctx, agent)); n != 0 {
 		t.Fatal("revoke twice")
 	}
-	if _, err := s.ActiveAgentID(ctx, "key-hash"); err == nil {
-		t.Fatal("revoked agent key must be rejected")
+	for _, hash := range []string{"key-hash", "unknown"} {
+		if _, err := s.ActiveAgentID(ctx, hash); err != auth.ErrRevokedAgentKey {
+			t.Fatalf("revoked or unknown agent key: %v", err)
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.ActiveAgentID(canceled, "key-hash"); err == nil || errors.Is(err, auth.ErrRevokedAgentKey) {
+		t.Fatalf("failed lookup: %v", err)
 	}
 
 	wf := must(s.CreateWorkflow(ctx, tg.ID, "login", []byte(`[{"path":"/login"}]`)))

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -72,8 +73,13 @@ func (s *Server) auth() gin.HandlerFunc {
 func (s *Server) agentAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, err := s.authn.AuthenticateAgent(c, c.GetHeader("X-Meridian-Agent-Key"))
-		if err != nil {
+		if errors.Is(err, auth.ErrInvalidAgentKey) || errors.Is(err, auth.ErrRevokedAgentKey) {
 			c.JSON(401, gin.H{"error": err.Error()})
+			c.Abort()
+			return
+		}
+		if err != nil { // not a 401: an agent may stop for good on that
+			c.JSON(503, gin.H{"error": "could not check the agent key, try again later"})
 			c.Abort()
 			return
 		}

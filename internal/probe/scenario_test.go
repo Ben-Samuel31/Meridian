@@ -193,9 +193,66 @@ func TestLateResendChangesNoIncident(t *testing.T) {
 	a := scenarioRun(target, StatusFail, svc.now().Add(-time.Minute))
 	record(t, svc, a, true)
 	record(t, svc, scenarioRun(target, StatusError, svc.now()), true)
+	inc.done = nil // as if the incident step of a had failed
 	record(t, svc, a, false)
 	if len(inc.failures) != 2 {
 		t.Fatalf("failures %v", inc.failures)
+	}
+}
+
+func TestOlderRunDeliveredFirstTimeLate(t *testing.T) {
+	// A late pass must not resolve the incident a newer failure opened.
+	svc, _, inc, target := setup(nil)
+	now := svc.now()
+	record(t, svc, scenarioRun(target, StatusFail, now), true)
+	record(t, svc, scenarioRun(target, StatusPass, now.Add(-time.Second)), true)
+	if len(inc.failures) != 1 || inc.recoveries != 0 {
+		t.Fatalf("late pass: failures %v recoveries %d", inc.failures, inc.recoveries)
+	}
+	// A late failure still counts, and the newer one resent does not count again.
+	svc, _, inc, target = setup(nil)
+	newer := scenarioRun(target, StatusFail, now)
+	record(t, svc, newer, true)
+	record(t, svc, scenarioRun(target, StatusFail, now.Add(-time.Second)), true)
+	record(t, svc, newer, false)
+	if len(inc.failures) != 2 {
+		t.Fatalf("late failure: failures %v", inc.failures)
+	}
+	// Nor does a late failure hide behind a newer pass.
+	record(t, svc, scenarioRun(target, StatusPass, now.Add(time.Second)), true)
+	record(t, svc, scenarioRun(target, StatusFail, now.Add(-2*time.Second)), true)
+	if len(inc.failures) != 3 || inc.recoveries != 1 {
+		t.Fatalf("late failure after a pass: failures %v recoveries %d", inc.failures, inc.recoveries)
+	}
+}
+
+func TestScenarioRunCorrectsAnImplausibleStart(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		outcome string
+		took    time.Duration // from the reported start to the finish
+		stepMS  int
+		want    time.Duration
+	}{
+		{"clock jumped by years", StatusPass, 3 * 365 * 24 * time.Hour, 2000, 2 * time.Second},
+		{"just over the margin", StatusFail, 5*time.Minute + 2001*time.Millisecond, 2000, 2 * time.Second},
+		{"at the margin", StatusFail, 5*time.Minute + 2*time.Second, 2000, 5*time.Minute + 2*time.Second},
+		{"long steps", StatusPass, time.Hour, 3_600_000, time.Hour},
+		{"error without steps", StatusError, 24 * time.Hour, 0, 0},
+		{"error within the margin", StatusError, time.Second, 0, time.Second},
+	} {
+		svc, runs, _, target := setup(nil)
+		svc.now = func() time.Time { return now }
+		run := scenarioRun(target, tc.outcome, now)
+		run.StartedAt = now.Add(-tc.took)
+		if len(run.Steps) > 0 {
+			run.Steps[0].DurationMS = tc.stepMS
+		}
+		stored := runs.scenarios[record(t, svc, run, true)]
+		if got := stored.FinishedAt.Sub(stored.StartedAt); got != tc.want || !stored.FinishedAt.Equal(now) {
+			t.Errorf("%s: stored %v long ending %v, want %v", tc.name, got, stored.FinishedAt, tc.want)
+		}
 	}
 }
 
@@ -203,12 +260,13 @@ func TestResendUsesTheStoredRun(t *testing.T) {
 	svc, runs, inc, target := setup(nil)
 	run := scenarioRun(target, StatusFail, svc.now())
 	id := record(t, svc, run, true)
+	inc.failures, inc.done = nil, nil // as if its incident step had failed
 	changed := scenarioRun(target, StatusPass, svc.now())
 	changed.ClientRunID = run.ClientRunID
 	if again := record(t, svc, changed, false); again != id {
 		t.Fatalf("resend returned %v, want %v", again, id)
 	}
-	if inc.recoveries != 0 || len(inc.failures) != 2 || inc.failures[1] != 2 || runs.scenarios[id].OverallStatus != StatusFail {
+	if inc.recoveries != 0 || len(inc.failures) != 1 || runs.scenarios[id].OverallStatus != StatusFail {
 		t.Fatalf("failures %v recoveries %d stored %+v", inc.failures, inc.recoveries, runs.scenarios[id])
 	}
 }
@@ -229,8 +287,8 @@ func TestScenarioRunsOfOneTargetDoNotOverlap(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if len(inc.failures) != 20 {
-		t.Fatalf("incident steps: %d", len(inc.failures))
+	if len(inc.failures) != 1 {
+		t.Fatalf("counted %d times", len(inc.failures))
 	}
 }
 

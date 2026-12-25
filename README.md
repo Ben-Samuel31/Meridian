@@ -429,8 +429,10 @@ The agent reports each run to `POST /agent/v1/scenario-runs` with its key in `X-
 
 - `outcome` is `pass`, `fail`, or `error` when the agent could not run the scenario. An `error` needs an `error_reason`. It opens and resolves no incident and does not count towards uptime, SLOs or trends.
 - The first delivery returns `201` and the run's `id`. Resending the same `run_id` for the same target returns `200` with the same `id`; the content stored first is kept.
-- `400` means the run is invalid or the target is not a CentralWatch target, `401` a bad key, `403` a target that is not assigned to this agent, and `413` a body over 1 MB. Sending the same run again will not help. After a `500`, resend the same run.
-- Limits: 1 MB (1,048,576 bytes) per request, 200 steps, and 1,000 characters for each message and `error_reason`.
+- Each run counts once on an incident, whatever order results arrive in. A pass that arrives after a newer result resolves nothing.
+- If `started_at` is more than five minutes earlier than `finished_at` minus the steps' durations, it is replaced by `finished_at` minus those durations.
+- `400` means the run is invalid or the target is not a CentralWatch target, `401` a bad key, `403` a target that is not assigned to this agent, and `413` a body over 1 MB. Sending the same run again will not help. After a `500` or `503`, resend the same run.
+- Limits: 1 MB (1,048,576 bytes) per request, 200 steps, and 1,000 characters for each step name, check `kind`, message and `error_reason`.
 
 Meridian works out the failed layer from the steps; see [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md#failed-layer-of-a-centralwatch-scenario). The run view lists every step.
 
