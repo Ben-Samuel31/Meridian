@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype/zeronull"
 
 	"github.com/meridian-observability/meridian/internal/probe"
 	"github.com/meridian-observability/meridian/internal/scheduler"
@@ -246,9 +247,15 @@ func (s *Store) FinishRun(ctx context.Context, runID uuid.UUID, finishedAt time.
 	return err
 }
 
-// ListRuns returns a target's 50 most recent runs, without layer results or steps.
+// ListRuns returns a target's 50 newest runs. Results holds only their failed
+// layers, which is what a list shows; Run returns all of them.
 func (s *Store) ListRuns(ctx context.Context, targetID uuid.UUID) ([]probe.Run, error) {
-	rows, err := s.pg.Query(ctx, `SELECT id,target_id,overall_status,started_at,finished_at,COALESCE(error_reason,'') FROM probe_runs WHERE target_id=$1 ORDER BY started_at DESC LIMIT 50`, targetID)
+	rows, err := s.pg.Query(ctx, `
+SELECT r.id,r.target_id,r.overall_status,r.started_at,r.finished_at,COALESCE(r.error_reason,''),
+  COALESCE(f.layer,0),COALESCE(f.status,''),COALESCE(f.latency_ms,0),COALESCE(f.error_msg,''),COALESCE(f.checked_at,r.started_at)
+  FROM (SELECT * FROM probe_runs WHERE target_id=$1 ORDER BY started_at DESC LIMIT 50) r
+  LEFT JOIN probe_results f ON f.run_id=r.id AND f.status='fail'
+ ORDER BY r.started_at DESC,r.id,f.layer`, targetID)
 	if err != nil {
 		return nil, err
 	}
@@ -256,8 +263,15 @@ func (s *Store) ListRuns(ctx context.Context, targetID uuid.UUID) ([]probe.Run, 
 	out := []probe.Run{}
 	for rows.Next() {
 		var r probe.Run
-		_ = rows.Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, &r.FinishedAt, &r.ErrorReason)
-		out = append(out, r)
+		var x probe.LayerResult
+		_ = rows.Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, (*zeronull.Timestamptz)(&r.FinishedAt), &r.ErrorReason, &x.Layer, &x.Status, &x.LatencyMS, &x.ErrorMessage, &x.CheckedAt)
+		if len(out) == 0 || out[len(out)-1].ID != r.ID {
+			out = append(out, r)
+		}
+		if x.Layer > 0 {
+			last := &out[len(out)-1]
+			last.Results = append(last.Results, x)
+		}
 	}
 	return out, nil
 }
@@ -266,7 +280,7 @@ func (s *Store) ListRuns(ctx context.Context, targetID uuid.UUID) ([]probe.Run, 
 func (s *Store) Run(ctx context.Context, id uuid.UUID) (probe.Run, error) {
 	var r probe.Run
 	var steps []byte
-	err := s.pg.QueryRow(ctx, `SELECT id,target_id,overall_status,started_at,finished_at,steps,COALESCE(error_reason,'') FROM probe_runs WHERE id=$1`, id).Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, &r.FinishedAt, &steps, &r.ErrorReason)
+	err := s.pg.QueryRow(ctx, `SELECT id,target_id,overall_status,started_at,finished_at,steps,COALESCE(error_reason,'') FROM probe_runs WHERE id=$1`, id).Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, (*zeronull.Timestamptz)(&r.FinishedAt), &steps, &r.ErrorReason)
 	if err != nil {
 		return r, err
 	}

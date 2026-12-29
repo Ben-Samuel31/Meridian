@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"slices"
@@ -357,8 +358,22 @@ func TestRunsResultsAndBaselines(t *testing.T) {
 	if _, err := s.Run(ctx, uuid.New()); err == nil {
 		t.Fatal("missing run")
 	}
-	if runs := must(s.ListRuns(ctx, tg.ID)); len(runs) != 2 || runs[0].ID != empty {
+	runs := must(s.ListRuns(ctx, tg.ID))
+	if len(runs) != 2 || runs[0].ID != empty || len(runs[0].Results) != 0 {
 		t.Fatalf("ListRuns newest first: %+v", runs)
+	}
+	if failed := runs[1].Results; len(failed) != 1 || failed[0].Layer != 2 || failed[0].Status != "fail" || failed[0].ErrorMessage != "401" {
+		t.Fatalf("ListRuns says what failed: %+v", failed)
+	}
+
+	// A run in progress has no finish time. It must not hide the older ones.
+	running := must(s.StartRun(ctx, tg.ID, "manual", later.Add(time.Second)))
+	if runs := must(s.ListRuns(ctx, tg.ID)); len(runs) != 3 || runs[0].ID != running || !runs[0].FinishedAt.IsZero() || runs[1].FinishedAt.IsZero() {
+		t.Fatalf("ListRuns with a run in progress: %+v", runs)
+	}
+	inProgress := must(s.Run(ctx, running))
+	if raw := string(must(json.Marshal(inProgress))); inProgress.OverallStatus != "running" || strings.Contains(raw, "finished_at") {
+		t.Fatalf("run in progress: %s", raw)
 	}
 }
 
