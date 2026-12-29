@@ -94,8 +94,10 @@ func (s *Service) Execute(ctx context.Context, targetID uuid.UUID, trigger strin
 		if layer, ok := firstFailedLayer(results); ok {
 			iid, verdict, e := s.incidents.RecordFailure(ctx, targetID, runID, layer)
 			if e == nil {
-				out.IncidentID = &iid
 				out.Verdict = verdict
+				if iid != uuid.Nil {
+					out.IncidentID = &iid
+				}
 			}
 		}
 	} else {

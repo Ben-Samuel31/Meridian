@@ -158,7 +158,7 @@ Meridian creates or updates an incident when a probe fails. An incident identifi
 - the failed layer;
 - how many other targets are failing at the same time.
 
-Repeat failures re-score the open incident. The scoring, with worked examples, is in [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md).
+Repeat failures re-score the unresolved incident. The scoring, with worked examples, is in [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md).
 
 Use **Acknowledge** to assign ownership and **Resolve** after the underlying issue is fixed.
 

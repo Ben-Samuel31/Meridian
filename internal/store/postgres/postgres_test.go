@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -308,7 +311,7 @@ func TestTargetLifecycle(t *testing.T) {
 
 	// A target with runs and an incident can still be deleted.
 	run := must(s.StartRun(ctx, created.ID, "manual", time.Now()))
-	must(s.CreateIncident(ctx, incident.Attribution{TargetID: created.ID, RunID: run, Layer: 1, Class: "network"}))
+	newIncident(t, s, incident.Attribution{TargetID: created.ID, RunID: run, Layer: 1, Class: "network"})
 	if !must(s.DeleteTarget(ctx, created.ID)) {
 		t.Fatal("delete")
 	}
@@ -373,21 +376,10 @@ func TestDeploymentsAndIncidents(t *testing.T) {
 	run := must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
 	causes := incident.Score(incident.Evidence{Layer: 3, At: time.Now(), Deployments: e.Deployments})
 	a := incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 3, Class: "contract", DeployID: &dep.ID, DeployDeltaMins: 5, Causes: causes}
-	if n := must(s.TouchOpenIncident(ctx, a)); n != 0 {
-		t.Fatal("nothing to touch yet")
-	}
-	if _, err := s.LatestOpenIncident(ctx, tg.ID, 3); err == nil {
-		t.Fatal("no open incident yet")
-	}
-	id := must(s.CreateIncident(ctx, a))
-	if n := must(s.TouchOpenIncident(ctx, a)); n != 1 {
-		t.Fatal("touch open incident")
-	}
-	if got := must(s.LatestOpenIncident(ctx, tg.ID, 3)); got != id {
-		t.Fatalf("LatestOpenIncident: %v", got)
-	}
-	if target, count := must2(s.IncidentFailureCount(ctx, id)); target != tg.ID || count != 2 {
-		t.Fatalf("IncidentFailureCount: %v %d", target, count)
+	id := newIncident(t, s, a)
+	a.RunID = must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
+	if again := newIncident(t, s, a); again != id {
+		t.Fatalf("a repeat failure stays on the open incident: %v %v", id, again)
 	}
 	list := must(s.ListIncidents(ctx))
 	if len(list) != 1 || list[0].TargetName != "api" || list[0].FailureCount != 2 || *list[0].NearestDeployID != dep.ID || list[0].Status != "open" {
@@ -413,10 +405,182 @@ func TestDeploymentsAndIncidents(t *testing.T) {
 		t.Fatalf("resolved incident: %+v", got)
 	}
 
-	second := must(s.CreateIncident(ctx, incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 1, Class: "network"}))
+	run = must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
+	second := newIncident(t, s, incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 1, Class: "network"})
 	s.ResolveOpenIncidents(ctx, tg.ID, time.Now())
-	if _, err := s.LatestOpenIncident(ctx, tg.ID, 1); err == nil {
-		t.Fatalf("ResolveOpenIncidents should resolve %v", second)
+	for _, i := range must(s.ListIncidents(ctx)) {
+		if i.Status != "resolved" {
+			t.Fatalf("ResolveOpenIncidents should resolve %v: %+v", second, i)
+		}
+	}
+}
+
+// newIncident records a failure whose run is not on an incident yet.
+func newIncident(t *testing.T, s *Store, a incident.Attribution) uuid.UUID {
+	t.Helper()
+	id, _, recorded, err := s.UpsertIncident(context.Background(), a)
+	if err != nil || !recorded {
+		t.Fatalf("UpsertIncident: recorded=%v err=%v", recorded, err)
+	}
+	return id
+}
+
+func TestConcurrentFailuresShareOneIncident(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	tg := newTarget(t, s, "api")
+	const n = 20
+	var wg sync.WaitGroup
+	counts := make(chan int, n)
+	for range n {
+		run := must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, count, recorded, err := s.UpsertIncident(ctx, incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 3, Class: "contract"})
+			if err != nil || !recorded {
+				t.Errorf("recorded=%v err=%v", recorded, err)
+			}
+			counts <- count
+		}()
+	}
+	wg.Wait()
+	if list := must(s.ListIncidents(ctx)); len(list) != 1 || list[0].FailureCount != n {
+		t.Fatalf("want one incident with %d failures: %+v", n, list)
+	}
+	close(counts)
+	var got []int
+	for c := range counts {
+		got = append(got, c)
+	}
+	slices.Sort(got)
+	for i, c := range got {
+		if c != i+1 {
+			t.Fatalf("every failure must get its own number from 1 to %d: %v", n, got)
+		}
+	}
+}
+
+func TestConcurrentRepeatsOfOneRunAreCountedOnce(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	tg := newTarget(t, s, "api")
+	a := incident.Attribution{TargetID: tg.ID, RunID: must(s.StartRun(ctx, tg.ID, "manual", time.Now())), Layer: 3, Class: "contract"}
+	var wg sync.WaitGroup
+	var recordedTimes atomic.Int32
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, recorded, err := s.UpsertIncident(ctx, a)
+			if err != nil {
+				t.Error(err)
+			}
+			if recorded {
+				recordedTimes.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if list := must(s.ListIncidents(ctx)); recordedTimes.Load() != 1 || len(list) != 1 || list[0].FailureCount != 1 {
+		t.Fatalf("recorded %d times: %+v", recordedTimes.Load(), list)
+	}
+}
+
+func TestFailureOnAcknowledgedIncidentStaysOnIt(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	tg := newTarget(t, s, "api")
+	a := incident.Attribution{TargetID: tg.ID, RunID: must(s.StartRun(ctx, tg.ID, "manual", time.Now())), Layer: 3, Class: "contract"}
+	id := newIncident(t, s, a)
+	if n := must(s.AcknowledgeIncident(ctx, id, "sam", "looking")); n != 1 {
+		t.Fatal("acknowledge")
+	}
+	a.RunID = must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
+	newIncident(t, s, a)
+	list := must(s.ListIncidents(ctx))
+	if len(list) != 1 || list[0].ID != id || list[0].RunID != a.RunID || list[0].Status != "acknowledged" || *list[0].Owner != "sam" || list[0].FailureCount != 2 {
+		t.Fatalf("ListIncidents: %+v", list)
+	}
+}
+
+func TestSameRunIsCountedOnce(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	tg := newTarget(t, s, "api")
+	a := incident.Attribution{TargetID: tg.ID, RunID: must(s.StartRun(ctx, tg.ID, "manual", time.Now())), Layer: 3, Class: "contract"}
+	id := newIncident(t, s, a)
+	repeat := func() {
+		t.Helper()
+		got, count, recorded, err := s.UpsertIncident(ctx, a)
+		if err != nil || recorded || count != 0 || got != id {
+			t.Fatalf("repeated run: %v recorded=%v err=%v", got, recorded, err)
+		}
+		if list := must(s.ListIncidents(ctx)); len(list) != 1 || list[0].FailureCount != 1 {
+			t.Fatalf("ListIncidents: %+v", list)
+		}
+	}
+	repeat()
+	if n := must(s.ResolveIncident(ctx, id, "fixed")); n != 1 {
+		t.Fatal("resolve")
+	}
+	repeat()
+}
+
+func TestMigrationMergesDuplicateIncidents(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, testdb.Postgres(t))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(s.Close)
+	for _, name := range []string{"001_initial.sql", "002_attribution.sql"} {
+		_, err := s.pg.Exec(ctx, string(must(migrations.ReadFile("migrations/"+name))))
+		check(t, err)
+	}
+	tg := newTarget(t, s, "api")
+	insert := func(status string, layer int, age time.Duration) uuid.UUID {
+		t.Helper()
+		run := must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
+		var id uuid.UUID
+		check(t, s.pg.QueryRow(ctx, `INSERT INTO incidents(target_id,run_id,failed_layer,attributed_to,status,last_seen_at) VALUES($1,$2,$3,'contract',$4,$5) RETURNING id`, tg.ID, run, layer, status, time.Now().Add(-age)).Scan(&id))
+		return id
+	}
+	acknowledge := func(id uuid.UUID, owner string, age time.Duration) {
+		t.Helper()
+		_, err := s.pg.Exec(ctx, `UPDATE incidents SET owner=$2,acknowledged_at=$3,acknowledgement_note=$2||' is looking' WHERE id=$1`, id, owner, time.Now().Add(-age))
+		check(t, err)
+	}
+	// The most recently acknowledged duplicate is not the most recently seen.
+	older := insert("acknowledged", 3, time.Hour)
+	acknowledge(older, "sam", 2*time.Hour)
+	oldest := insert("acknowledged", 3, 3*time.Hour)
+	acknowledge(oldest, "alex", 4*time.Hour)
+	newer := insert("open", 3, time.Minute)
+	otherLayer := insert("open", 1, time.Hour)
+
+	check(t, s.Migrate(ctx))
+	check(t, s.Migrate(ctx))
+
+	list := must(s.ListIncidents(ctx))
+	if len(list) != 4 {
+		t.Fatalf("duplicates are resolved, not deleted: %+v", list)
+	}
+	for _, i := range list {
+		switch i.ID {
+		case older, oldest:
+			if i.Status != "resolved" || i.ResolvedAt == nil || i.ResolutionNote == nil || *i.ResolutionNote != "Merged into a newer incident for the same failure" {
+				t.Fatalf("older duplicate: %+v", i)
+			}
+		case newer:
+			if i.Status != "acknowledged" || i.Owner == nil || *i.Owner != "sam" || i.AcknowledgedAt == nil || i.AcknowledgementNote == nil || *i.AcknowledgementNote != "sam is looking" {
+				t.Fatalf("the survivor keeps the latest acknowledgement: %+v", i)
+			}
+		case otherLayer:
+			if i.Status != "open" || i.Owner != nil {
+				t.Fatalf("unrelated incident: %+v", i)
+			}
+		}
 	}
 }
 
@@ -455,7 +619,7 @@ func TestAlertRulesAndDeliveries(t *testing.T) {
 	}
 
 	run := must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
-	inc := must(s.CreateIncident(ctx, incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 1, Class: "network"}))
+	inc := newIncident(t, s, incident.Attribution{TargetID: tg.ID, RunID: run, Layer: 1, Class: "network"})
 	s.RecordDelivery(ctx, alert.Delivery{RuleID: first, IncidentID: &inc, Channel: "webhook", Status: "failed", Attempt: 1, ResponseStatus: 500, Message: "server error"})
 	s.RecordDelivery(ctx, alert.Delivery{RuleID: first, Channel: "email", Status: "sent", Attempt: 1})
 	deliveries := must(s.ListAlertDeliveries(ctx, first))
@@ -667,7 +831,7 @@ func TestCleanupRetention(t *testing.T) {
 	u := newUser(t, s, "u@example.com", "viewer")
 	old := time.Now().Add(-100 * 24 * time.Hour)
 	oldRun := must(s.InsertCompletedRun(ctx, tg.ID, "manual", old, old, "fail"))
-	must(s.CreateIncident(ctx, incident.Attribution{TargetID: tg.ID, RunID: oldRun, Layer: 1, Class: "network"}))
+	newIncident(t, s, incident.Attribution{TargetID: tg.ID, RunID: oldRun, Layer: 1, Class: "network"})
 	seedRun(t, s, tg.ID, time.Now(), "pass", 1, "pass")
 	must(s.CreateSession(ctx, u, old))
 	must(s.CreateSession(ctx, u, time.Now().Add(time.Hour)))

@@ -82,9 +82,9 @@ best-scoring deployment only when it reaches medium confidence. A weak
 deployment is still listed among the causes, but is not reported as *the*
 deployment. A failed run's `verdict` is the top cause in one line.
 
-Repeat failures of an open incident re-score it with fresh evidence. An
-incident that opened before other targets started failing therefore moves
-to "shared outage" once they do.
+Repeat failures of an open or acknowledged incident re-score it with fresh
+evidence. An incident that opened before other targets started failing
+therefore moves to "shared outage" once they do.
 
 ## Worked examples
 

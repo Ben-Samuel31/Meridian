@@ -18,15 +18,14 @@ import (
 type fakeStore struct {
 	mu         sync.Mutex
 	rules      []Rule
-	count      int
+	askedFor   uuid.UUID // target and count of the last RulesForFailure
+	askedCount int
 	deliveries chan Delivery
 	updated    map[uuid.UUID]string
 }
 
-func (f *fakeStore) IncidentFailureCount(context.Context, uuid.UUID) (uuid.UUID, int, error) {
-	return uuid.New(), f.count, nil
-}
-func (f *fakeStore) RulesForFailure(context.Context, uuid.UUID, int) ([]Rule, error) {
+func (f *fakeStore) RulesForFailure(_ context.Context, target uuid.UUID, count int) ([]Rule, error) {
+	f.askedFor, f.askedCount = target, count
 	return f.rules, nil
 }
 func (f *fakeStore) Rule(_ context.Context, id uuid.UUID) (Rule, error) {
@@ -132,11 +131,14 @@ func TestDispatchDeliversWebhookAndRetries(t *testing.T) {
 	defer srv.Close()
 	c := NewWebhookCipher("k")
 	sealed, _ := c.Encrypt(srv.URL)
-	store := &fakeStore{count: 3, deliveries: make(chan Delivery, 10), rules: []Rule{{ID: uuid.New(), Name: "Checkout", Webhook: sealed}}}
+	store := &fakeStore{deliveries: make(chan Delivery, 10), rules: []Rule{{ID: uuid.New(), Name: "Checkout", Webhook: sealed}}}
 	d := NewDispatcher(store, srv.Client(), c, NewMailer(SMTPConfig{}))
 	d.sleep = func(time.Duration) {}
-	incident := uuid.New()
-	d.Dispatch(context.Background(), incident)
+	incident, target := uuid.New(), uuid.New()
+	d.Dispatch(context.Background(), incident, target, 3)
+	if store.askedFor != target || store.askedCount != 3 {
+		t.Fatalf("rules must be matched on the given target and count: %v %d", store.askedFor, store.askedCount)
+	}
 
 	first := next(t, store.deliveries)
 	if first.Status != "failed" || first.Attempt != 1 || first.ResponseStatus != 502 || first.Message != "webhook returned HTTP 502" {

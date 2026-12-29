@@ -61,12 +61,16 @@ func (f fakeConfigs) Config(_ context.Context, id uuid.UUID) (Config, error) {
 }
 
 type fakeIncidents struct {
-	failures   []int
-	recoveries int
+	failures        []int
+	recoveries      int
+	alreadyRecorded bool
 }
 
 func (f *fakeIncidents) RecordFailure(_ context.Context, _, _ uuid.UUID, layer int) (uuid.UUID, string, error) {
 	f.failures = append(f.failures, layer)
+	if f.alreadyRecorded {
+		return uuid.Nil, "deploy_regression", nil
+	}
 	return uuid.New(), "deploy_regression", nil
 }
 func (f *fakeIncidents) RecordRecovery(context.Context, uuid.UUID, time.Time) { f.recoveries++ }
@@ -117,6 +121,15 @@ func TestExecuteFailureOpensIncidentForFirstFailedLayer(t *testing.T) {
 	}
 	if runs.started[0] != "manual" {
 		t.Fatalf("trigger = %q", runs.started[0])
+	}
+}
+
+func TestExecuteWithoutAnIncidentIDOmitsIt(t *testing.T) {
+	svc, _, inc, id := setup(fakeRunner(layers(StatusFail)))
+	inc.alreadyRecorded = true
+	run, err := svc.Execute(context.Background(), id, "manual")
+	if err != nil || run.IncidentID != nil || run.Verdict != "deploy_regression" {
+		t.Fatalf("a nil incident ID must not be reported: %+v %v", run, err)
 	}
 }
 
