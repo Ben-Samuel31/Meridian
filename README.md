@@ -398,7 +398,7 @@ The agent connects **outward** to Meridian. You do not need to open inbound fire
 A **CentralWatch scenario** target is a check that only a CentralWatch agent on your side can run. It names a service, a scenario and an environment instead of a base URL. Meridian never probes it: **Run probe**, release gates and workflows are not available for it.
 
 1. In **Targets**, choose the **CentralWatch scenario** protocol and enter the three names.
-2. Assign the target to an agent in **Administration → Agents**.
+2. Assign the target to an agent in **Administration → Agents**. `meridian-agent` runs REST and GraphQL targets; a CentralWatch agent runs only CentralWatch scenarios.
 3. Set a recurring interval.
 
 An agent receives these targets only when it asks for them with `GET /agent/v1/assignments?types=centralwatch`; `meridian-agent` never receives them. A stopped CentralWatch agent raises no alert.
