@@ -23,7 +23,9 @@ try {
   await page.getByLabel('Password').fill(process.env.MERIDIAN_E2E_ADMIN_PASSWORD || 'meridian-demo')
   await page.getByRole('button', { name: 'Sign in' }).click()
   await page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name: 'incidents' }).click()
-  await page.locator('.likely-causes').first().waitFor({ timeout: 15000 })
+  await page.locator('article.incident-card').first().waitFor({ timeout: 15000 })
+  // Resolved incidents start folded.
+  await page.locator('article.incident-card.resolved > details').evaluateAll((all) => all.forEach((one) => { one.open = true }))
 
   const cards = page.locator('article.incident-card')
   const card = (name, status) => cards.filter({ hasText: name }).filter({ has: page.locator(`.incident-state.${status}`) }).first()
@@ -41,7 +43,7 @@ try {
   if (openCount < 4) fail(`expected 4 open outage incidents, found ${openCount}`)
   for (let i = 0; i < openCount; i++) {
     const top = await open.nth(i).locator('.likely-causes > ol > li').first().innerText()
-    if (!top.includes('Shared outage affecting several targets') || !top.includes('HIGH')) fail(`open incident ${i + 1} top cause: ${top.split('\n')[0]}`)
+    if (!top.includes('Shared outage affecting several targets') || !top.includes('High confidence')) fail(`open incident ${i + 1} top cause: ${top.split('\n')[0]}`)
   }
   // The checkout outage card lists the earlier deployment as a weaker cause.
   const outage = card(facts.checkout, 'open')
