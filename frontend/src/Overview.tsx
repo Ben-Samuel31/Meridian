@@ -25,7 +25,7 @@ function ago(value?:string|null, now=Date.now()) {
 function bucketClass(b:Bucket) { return b.failed && b.passed ? 'mixed' : b.failed ? 'fail' : b.passed ? 'pass' : 'none' }
 const pct = (value:number) => `${value.toFixed(value === 100 ? 0 : 2)}%`
 
-export default function Overview({fetchJSON,incidents,onOpenTarget,onOpenIncidents,onStatuses}:{fetchJSON:(path:string)=>Promise<any>;incidents:OverviewIncident[];onOpenTarget:(id:string)=>void;onOpenIncidents:()=>void;onStatuses?:(statuses:Record<string,string>)=>void}) {
+export default function Overview({scenarioLabels,fetchJSON,incidents,onOpenTarget,onOpenIncidents,onStatuses}:{scenarioLabels:Record<string,string>;fetchJSON:(path:string)=>Promise<any>;incidents:OverviewIncident[];onOpenTarget:(id:string)=>void;onOpenIncidents:()=>void;onStatuses?:(statuses:Record<string,string>)=>void}) {
   const [data,setData] = useState<OverviewData|null>(null), [trends,setTrends] = useState<TrendPoint[]>([]), [layers,setLayers] = useState<LayerBreakdown[]>([])
   const [error,setError] = useState(''), [loading,setLoading] = useState(false), [now,setNow] = useState(Date.now())
 
@@ -77,7 +77,7 @@ export default function Overview({fetchJSON,incidents,onOpenTarget,onOpenInciden
       {sorted.length === 0 ? <p className="muted">Add a target on the Targets tab to start monitoring.</p> : <div className="ov-health">
         {sorted.map(target => <button key={target.id} className={`ov-card ${target.latest_status}`} onClick={() => onOpenTarget(target.id)} title={`Open ${target.name}`}>
           <div className="ov-card-top"><span className={`status-dot ${target.latest_status}`}/><strong>{target.name}</strong>{target.slo && target.slo.state !== 'no_data' && <span className={`ov-slo ${target.slo.state}`}>SLO {target.slo.state.replace('_',' ')}</span>}</div>
-          <small className="ov-host">{target.type.toUpperCase()} · {host(target.base_url)}</small>
+          <small className="ov-host">{target.type.toUpperCase()} · {scenarioLabels[target.id] ?? host(target.base_url)}</small>
           <div className="ov-strip" aria-label="Hourly results for the last 24 hours">{target.buckets.map(b => <i key={b.at} className={bucketClass(b)} title={`${new Date(b.at).toLocaleString()}: ${b.passed} passed, ${b.failed} failed`}/>)}</div>
           <div className="ov-card-stats"><span>{target.runs ? pct(target.uptime_percent) : '—'} <small>uptime</small></span><span>{target.runs ? `${target.average_latency_ms} ms` : '—'} <small>avg</small></span><span><small>checked</small> {ago(target.last_checked_at, now)}</span></div>
         </button>)}

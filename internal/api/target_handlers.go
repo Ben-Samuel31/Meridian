@@ -24,24 +24,34 @@ import (
 
 func (s *Server) createTarget(c *gin.Context) {
 	var in struct {
-		Name    string `json:"name"`
-		BaseURL string `json:"base_url"`
-		Type    string `json:"type"`
+		Name         string                    `json:"name"`
+		BaseURL      string                    `json:"base_url"`
+		Type         string                    `json:"type"`
+		CentralWatch *probe.CentralWatchConfig `json:"centralwatch"`
 	}
 	_ = c.ShouldBindJSON(&in)
 	in.Name = strings.TrimSpace(in.Name)
-	if in.Name == "" || (in.Type != "rest" && in.Type != "graphql") {
-		c.JSON(400, gin.H{"error": "name, base_url, and type (rest|graphql) are required"})
+	agentOnly := in.Type == probe.TypeCentralWatch
+	if in.Name == "" || (in.Type != "rest" && in.Type != "graphql" && !agentOnly) {
+		c.JSON(400, gin.H{"error": "name, base_url, and type (rest|graphql|centralwatch) are required"})
 		return
 	}
-	parsed, err := url.ParseRequestURI(in.BaseURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		c.JSON(400, gin.H{"error": "base_url must be an absolute http(s) URL"})
-		return
-	}
-	if err := netguard.ValidateURL(parsed); err != nil {
-		c.JSON(400, gin.H{"error": "base_url is blocked by outbound security policy: " + err.Error()})
-		return
+	if agentOnly {
+		if !completeCentralWatch(in.CentralWatch) {
+			c.JSON(400, gin.H{"error": errCentralWatchNames})
+			return
+		}
+		in.BaseURL = "" // the agent's workspace holds the URLs
+	} else {
+		parsed, err := url.ParseRequestURI(in.BaseURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			c.JSON(400, gin.H{"error": "base_url must be an absolute http(s) URL"})
+			return
+		}
+		if err := netguard.ValidateURL(parsed); err != nil {
+			c.JSON(400, gin.H{"error": "base_url is blocked by outbound security policy: " + err.Error()})
+			return
+		}
 	}
 	// Target names are unique, ignoring case and surrounding whitespace; the
 	// store serialises concurrent creates of the same name.
@@ -54,7 +64,29 @@ func (s *Server) createTarget(c *gin.Context) {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
+	if agentOnly {
+		// Without its scenario names the target could never run.
+		if err := s.mongo.SaveConfig(c, probe.Config{TargetID: t.ID.String(), CentralWatch: in.CentralWatch}); err != nil {
+			message := "could not save the scenario: " + err.Error()
+			if _, delErr := s.db.DeleteTarget(c, t.ID); delErr != nil {
+				message += "; delete the incomplete target by hand: " + delErr.Error()
+			}
+			c.JSON(500, gin.H{"error": message})
+			return
+		}
+	}
 	c.JSON(201, t)
+}
+
+const errCentralWatchNames = "centralwatch needs a service, scenario and environment"
+
+// completeCentralWatch trims the three names and reports whether all are set.
+func completeCentralWatch(c *probe.CentralWatchConfig) bool {
+	if c == nil {
+		return false
+	}
+	c.Service, c.Scenario, c.Environment = strings.TrimSpace(c.Service), strings.TrimSpace(c.Scenario), strings.TrimSpace(c.Environment)
+	return c.Service != "" && c.Scenario != "" && c.Environment != ""
 }
 
 func (s *Server) listTargets(c *gin.Context) {
@@ -123,7 +155,7 @@ func (s *Server) putSchedule(c *gin.Context) {
 		c.JSON(404, gin.H{"error": "target not found"})
 		return
 	}
-	if agentID == nil {
+	if agentID == nil && t.Type != probe.TypeCentralWatch {
 		s.scheduler.Upsert(t.ID, time.Duration(in.IntervalSeconds)*time.Second)
 	} else {
 		s.scheduler.Pause(t.ID)
@@ -136,7 +168,8 @@ func (s *Server) putConfig(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if _, err := s.target(c, id); err != nil {
+	t, err := s.target(c, id)
+	if err != nil {
 		c.JSON(404, gin.H{"error": "target not found"})
 		return
 	}
@@ -146,13 +179,17 @@ func (s *Server) putConfig(c *gin.Context) {
 		return
 	}
 	cfg.TargetID = id.String()
+	if t.Type == probe.TypeCentralWatch && !completeCentralWatch(cfg.CentralWatch) {
+		c.JSON(400, gin.H{"error": errCentralWatchNames})
+		return
+	}
 	if cfg.L1.TimeoutMS == 0 {
 		cfg.L1.TimeoutMS = 3000
 	}
 	if cfg.L3.ExpectedStatus == 0 {
 		cfg.L3.ExpectedStatus = 200
 	}
-	err := s.mongo.SaveConfig(c, cfg)
+	err = s.mongo.SaveConfig(c, cfg)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -167,7 +204,7 @@ func (s *Server) runProbe(c *gin.Context) {
 	}
 	out, err := s.probes.Execute(c, id, "manual")
 	if err != nil {
-		c.JSON(400, gin.H{"error": err.Error()})
+		c.JSON(executeStatus(err), gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(201, out)
@@ -182,7 +219,7 @@ func (s *Server) gate(c *gin.Context) {
 	defer cancel()
 	out, err := s.probes.Execute(ctx, id, "ci_gate")
 	if err != nil {
-		c.JSON(400, gin.H{"error": err.Error()})
+		c.JSON(executeStatus(err), gin.H{"error": err.Error()})
 		return
 	}
 	status := 200
@@ -190,6 +227,13 @@ func (s *Server) gate(c *gin.Context) {
 		status = 409
 	}
 	c.JSON(status, out)
+}
+
+func executeStatus(err error) int {
+	if errors.Is(err, probe.ErrAgentOnly) {
+		return 409
+	}
+	return 400
 }
 
 func (s *Server) pauseTarget(c *gin.Context) {

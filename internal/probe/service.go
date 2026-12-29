@@ -14,6 +14,7 @@ var (
 	ErrConfigNotFound = errors.New("target configuration not found")
 	ErrSaveRun        = errors.New("could not record agent run")
 	ErrSaveResult     = errors.New("could not record agent result")
+	ErrAgentOnly      = errors.New("this check runs on a CentralWatch agent, so Meridian cannot start it")
 )
 
 // RunStore persists targets' probe runs and layer results.
@@ -65,6 +66,9 @@ func (s *Service) Execute(ctx context.Context, targetID uuid.UUID, trigger strin
 	t, err := s.runs.Target(ctx, targetID)
 	if err != nil {
 		return Run{}, ErrTargetNotFound
+	}
+	if t.Type == TypeCentralWatch {
+		return Run{}, ErrAgentOnly
 	}
 	cfg, err := s.configs.Config(ctx, targetID)
 	if err != nil {

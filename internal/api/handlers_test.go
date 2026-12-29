@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,9 @@ type fakeStore struct {
 	assigned map[uuid.UUID]uuid.UUID // target -> agent
 	touched  int
 	deploys  []string // target/version/source/delivery of recorded deployments
+
+	targetErr   error
+	assignments int // AssignAgent calls
 }
 
 func newFakeStore() *fakeStore {
@@ -60,6 +64,84 @@ func (f *fakeStore) TargetAssignedTo(_ context.Context, targetID, agentID uuid.U
 	return f.assigned[targetID] == agentID, nil
 }
 func (f *fakeStore) TouchAgent(context.Context, uuid.UUID) { f.touched++ }
+
+// Target also answers for targets known only through an assignment.
+func (f *fakeStore) Target(_ context.Context, id uuid.UUID) (probe.Target, error) {
+	if f.targetErr != nil {
+		return probe.Target{}, f.targetErr
+	}
+	if t, ok := f.targets[id]; ok {
+		return t, nil
+	}
+	if _, ok := f.assigned[id]; ok {
+		return probe.Target{ID: id, Type: "rest"}, nil
+	}
+	return probe.Target{}, errors.New("no rows")
+}
+func (f *fakeStore) DeleteTarget(_ context.Context, id uuid.UUID) (bool, error) {
+	_, ok := f.targets[id]
+	delete(f.targets, id)
+	return ok, nil
+}
+func (f *fakeStore) AgentTargets(_ context.Context, agentID uuid.UUID) ([]probe.Target, error) {
+	var out []probe.Target
+	for id, a := range f.assigned {
+		if a == agentID {
+			out = append(out, f.targets[id])
+		}
+	}
+	return out, nil
+}
+func (f *fakeStore) AssignAgent(_ context.Context, id uuid.UUID, _ *uuid.UUID) (int, error) {
+	f.assignments++
+	return f.targets[id].ScheduleIntervalSeconds, nil
+}
+func (f *fakeStore) SetSchedule(_ context.Context, id uuid.UUID, seconds int) (probe.Target, *uuid.UUID, error) {
+	t := f.targets[id]
+	t.ScheduleIntervalSeconds = seconds
+	f.targets[id] = t
+	return t, nil, nil
+}
+func (f *fakeStore) CreateWorkflow(context.Context, uuid.UUID, string, []byte) (uuid.UUID, error) {
+	return uuid.New(), nil
+}
+func (f *fakeStore) Workflow(context.Context, uuid.UUID) (uuid.UUID, []byte, error) {
+	for id := range f.targets {
+		return id, []byte(`[{"path":"/x"}]`), nil
+	}
+	return uuid.Nil, nil, errors.New("no rows")
+}
+
+type fakeConfigStore struct {
+	ConfigStore
+	saved   map[uuid.UUID]probe.Config
+	saveErr error
+}
+
+func (f *fakeConfigStore) Config(_ context.Context, id uuid.UUID) (probe.Config, error) {
+	c, ok := f.saved[id]
+	if !ok {
+		return probe.Config{}, errors.New("no documents")
+	}
+	return c, nil
+}
+func (f *fakeConfigStore) SaveConfig(_ context.Context, c probe.Config) error {
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	f.saved[uuid.MustParse(c.TargetID)] = c
+	return nil
+}
+
+type fakeScheduler struct {
+	Scheduler
+	calls []string
+}
+
+func (f *fakeScheduler) Upsert(_ uuid.UUID, d time.Duration) {
+	f.calls = append(f.calls, "upsert "+d.String())
+}
+func (f *fakeScheduler) Pause(uuid.UUID) { f.calls = append(f.calls, "pause") }
 
 // fakeAuth is the auth.Store behind the real auth.Service.
 type fakeAuth struct {
@@ -101,9 +183,15 @@ func (f *fakeAuth) UseRecoveryCode(context.Context, uuid.UUID, string) error {
 	return errors.New("no rows")
 }
 
-type fakeProber struct{ executed []string }
+type fakeProber struct {
+	executed []string
+	err      error
+}
 
 func (f *fakeProber) Execute(_ context.Context, id uuid.UUID, trigger string) (probe.Run, error) {
+	if f.err != nil {
+		return probe.Run{}, f.err
+	}
 	f.executed = append(f.executed, trigger+":"+id.String())
 	return probe.Run{ID: uuid.New(), TargetID: id, OverallStatus: probe.StatusPass}, nil
 }
@@ -118,17 +206,21 @@ type harness struct {
 	db     *fakeStore
 	auth   *fakeAuth
 	probes *fakeProber
+	cfgs   *fakeConfigStore
+	sched  *fakeScheduler
 	signer auth.Signer
 }
 
 func newHarness(t *testing.T) *harness {
 	gin.SetMode(gin.TestMode)
-	h := &harness{t: t, db: newFakeStore(), auth: &fakeAuth{tokens: map[string]auth.APIToken{}, sessions: map[uuid.UUID][2]string{}, agents: map[string]uuid.UUID{}}, probes: &fakeProber{}, signer: auth.NewSigner("test-secret")}
+	h := &harness{t: t, db: newFakeStore(), auth: &fakeAuth{tokens: map[string]auth.APIToken{}, sessions: map[uuid.UUID][2]string{}, agents: map[string]uuid.UUID{}}, probes: &fakeProber{}, cfgs: &fakeConfigStore{saved: map[uuid.UUID]probe.Config{}}, sched: &fakeScheduler{}, signer: auth.NewSigner("test-secret")}
 	s := New(Deps{
-		Config: config.Config{CORSOrigins: config.DefaultCORSOrigins},
-		Store:  h.db,
-		Probes: h.probes,
-		Auth:   auth.NewService(h.auth, h.signer, "", 12),
+		Config:    config.Config{CORSOrigins: config.DefaultCORSOrigins},
+		Store:     h.db,
+		Probes:    h.probes,
+		Configs:   h.cfgs,
+		Scheduler: h.sched,
+		Auth:      auth.NewService(h.auth, h.signer, "", 12),
 	})
 	h.srv = s.Handler()
 	return h
@@ -288,5 +380,184 @@ func TestAgentCanOnlyReportAssignedTargets(t *testing.T) {
 	}
 	if len(h.probes.executed) != 1 || h.db.touched != 1 {
 		t.Fatalf("executed %v touched %d", h.probes.executed, h.db.touched)
+	}
+}
+
+const centralWatchBody = `{"name":"Checkout","type":"centralwatch","centralwatch":{"service":"Shop","scenario":"Checkout works","environment":"Production"}}`
+
+// centralWatchTarget adds a scheduled CentralWatch target to the fake store.
+func (h *harness) centralWatchTarget() uuid.UUID {
+	id := uuid.New()
+	h.db.targets[id] = probe.Target{ID: id, Name: "Checkout", Type: probe.TypeCentralWatch, ScheduleIntervalSeconds: 60}
+	h.cfgs.saved[id] = probe.Config{TargetID: id.String(), CentralWatch: &probe.CentralWatchConfig{Service: "Shop", Scenario: "Checkout works", Environment: "Production"}}
+	return id
+}
+
+// agent enrols an agent and returns its ID and key.
+func (h *harness) agent() (uuid.UUID, string) {
+	id := uuid.New()
+	key, hash, err := auth.NewToken(auth.AgentKeyPrefix)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.auth.agents[hash] = id
+	return id, key
+}
+
+func (h *harness) asAgent(method, path, key, body string) (int, map[string]any) {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("X-Meridian-Agent-Key", key)
+	rec := httptest.NewRecorder()
+	h.srv.ServeHTTP(rec, req)
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out
+}
+
+func TestCreateCentralWatchTarget(t *testing.T) {
+	h := newHarness(t)
+	admin := h.session("admin")
+	for _, bad := range []string{
+		`{"name":"a","type":"centralwatch"}`,
+		`{"name":"a","type":"centralwatch","centralwatch":{"service":" ","scenario":"s","environment":"e"}}`,
+		`{"name":"a","type":"centralwatch","centralwatch":{"service":"s","scenario":"","environment":"e"}}`,
+		`{"name":"a","type":"centralwatch","centralwatch":{"service":"s","scenario":"s","environment":""}}`,
+	} {
+		if code, _ := h.do("POST", "/targets", admin, bad); code != 400 {
+			t.Fatalf("%s: %d", bad, code)
+		}
+	}
+	if len(h.db.created) != 0 {
+		t.Fatalf("invalid targets reached the store: %v", h.db.created)
+	}
+	code, body := h.do("POST", "/targets", admin, centralWatchBody)
+	if code != 201 || body["base_url"] != "" || body["type"] != "centralwatch" {
+		t.Fatalf("create: %d %v", code, body)
+	}
+	id := uuid.MustParse(body["id"].(string))
+	got := h.cfgs.saved[id].CentralWatch
+	if got == nil || *got != (probe.CentralWatchConfig{Service: "Shop", Scenario: "Checkout works", Environment: "Production"}) {
+		t.Fatalf("saved config: %+v", got)
+	}
+	path := "/targets/" + id.String() + "/config"
+	if code, _ := h.do("PUT", path, admin, `{"centralwatch":{"service":"Shop","scenario":" ","environment":"Staging"}}`); code != 400 {
+		t.Fatalf("blank name on update: %d", code)
+	}
+	if code, _ := h.do("PUT", path, admin, `{"centralwatch":{"service":"Shop","scenario":"Refund","environment":"Staging"}}`); code != 200 || h.cfgs.saved[id].CentralWatch.Scenario != "Refund" {
+		t.Fatalf("update: %d %+v", code, h.cfgs.saved[id])
+	}
+}
+
+func TestCreateCentralWatchTargetRollsBack(t *testing.T) {
+	h := newHarness(t)
+	h.cfgs.saveErr = errors.New("mongo down")
+	code, _ := h.do("POST", "/targets", h.session("admin"), centralWatchBody)
+	if code != 500 || len(h.db.created) != 1 || len(h.db.targets) != 0 {
+		t.Fatalf("code %d created %v left %v", code, h.db.created, h.db.targets)
+	}
+}
+
+func TestProbeAndGateRefuseCentralWatchTargets(t *testing.T) {
+	h := newHarness(t)
+	h.probes.err = probe.ErrAgentOnly
+	id := h.centralWatchTarget().String()
+	for _, action := range []string{"probe", "gate"} {
+		code, body := h.do("POST", "/targets/"+id+"/"+action, h.session("admin"), "")
+		if code != 409 || body["error"] != probe.ErrAgentOnly.Error() {
+			t.Fatalf("%s: %d %v", action, code, body)
+		}
+	}
+}
+
+func TestAssignmentsHideCentralWatchByDefault(t *testing.T) {
+	h := newHarness(t)
+	agent, key := h.agent()
+	for _, kind := range []string{"rest", "graphql", probe.TypeCentralWatch} {
+		id := uuid.New()
+		h.db.targets[id] = probe.Target{ID: id, Type: kind}
+		h.db.assigned[id] = agent
+		h.cfgs.saved[id] = probe.Config{TargetID: id.String()}
+	}
+	types := func(query string) string {
+		code, body := h.asAgent("GET", "/agent/v1/assignments"+query, key, "")
+		if code != 200 {
+			t.Fatalf("%q: %d %v", query, code, body)
+		}
+		var out []string
+		for _, a := range body["assignments"].([]any) {
+			out = append(out, a.(map[string]any)["target"].(map[string]any)["type"].(string))
+		}
+		slices.Sort(out)
+		return strings.Join(out, ",")
+	}
+	if got := types(""); got != "graphql,rest" {
+		t.Fatalf("default: %s", got)
+	}
+	if got := types("?types=centralwatch"); got != "centralwatch" {
+		t.Fatalf("centralwatch: %s", got)
+	}
+	if got := types("?types=rest,centralwatch"); got != "centralwatch,rest" {
+		t.Fatalf("list: %s", got)
+	}
+	if code, _ := h.asAgent("GET", "/agent/v1/assignments?types=soap", key, ""); code != 400 {
+		t.Fatalf("unknown type: %d", code)
+	}
+}
+
+func TestAgentRunRefusesCentralWatchTarget(t *testing.T) {
+	h := newHarness(t)
+	agent, key := h.agent()
+	id := h.centralWatchTarget()
+	h.db.assigned[id] = agent
+	body := `{"target_id":"` + id.String() + `","overall_status":"pass","results":[{"layer":1,"status":"pass"},{"layer":2,"status":"pass"},{"layer":3,"status":"pass"},{"layer":4,"status":"pass"}]}`
+	if code, _ := h.asAgent("POST", "/agent/v1/runs", key, body); code != 400 || len(h.probes.executed) != 0 {
+		t.Fatalf("%d %v", code, h.probes.executed)
+	}
+}
+
+func TestUnassigningNeverSchedulesCentralWatch(t *testing.T) {
+	h := newHarness(t)
+	admin := h.session("admin")
+	id := h.centralWatchTarget().String()
+	if code, _ := h.do("PUT", "/targets/"+id+"/agent", admin, `{"agent_id":""}`); code != 200 {
+		t.Fatalf("unassign: %d", code)
+	}
+	if code, _ := h.do("PUT", "/targets/"+id+"/schedule", admin, `{"interval_seconds":30}`); code != 200 {
+		t.Fatalf("schedule: %d", code)
+	}
+	if got := strings.Join(h.sched.calls, ","); got != "pause,pause" {
+		t.Fatalf("scheduler calls: %s", got)
+	}
+}
+
+func TestWorkflowRefusesCentralWatchTarget(t *testing.T) {
+	h := newHarness(t)
+	admin := h.session("admin")
+	id := h.centralWatchTarget().String()
+	if code, _ := h.do("POST", "/workflows", admin, `{"target_id":"`+id+`","name":"w","steps":[{"path":"/x"}]}`); code != 400 {
+		t.Fatalf("create: %d", code)
+	}
+	if code, body := h.do("POST", "/workflows/"+uuid.NewString()+"/run", admin, ""); code != 409 || body["error"] != probe.ErrAgentOnly.Error() {
+		t.Fatalf("run: %d %v", code, body)
+	}
+}
+
+func TestFailedTargetLoadLeavesTheAssignment(t *testing.T) {
+	h := newHarness(t)
+	id := uuid.New()
+	h.db.targets[id] = probe.Target{ID: id, Type: "rest", ScheduleIntervalSeconds: 60}
+	h.db.targetErr = errors.New("connection reset")
+	code, _ := h.do("PUT", "/targets/"+id.String()+"/agent", h.session("admin"), `{"agent_id":""}`)
+	if code != 404 || h.db.assignments != 0 || len(h.sched.calls) != 0 {
+		t.Fatalf("code %d, assignments %d, scheduler %v", code, h.db.assignments, h.sched.calls)
+	}
+}
+
+func TestCreateWorkflowReportsAFailedTargetLoad(t *testing.T) {
+	h := newHarness(t)
+	h.db.targetErr = errors.New("connection reset")
+	code, _ := h.do("POST", "/workflows", h.session("admin"), `{"target_id":"`+uuid.NewString()+`","name":"w","steps":[{"path":"/x"}]}`)
+	if code != 500 {
+		t.Fatalf("code %d", code)
 	}
 }
