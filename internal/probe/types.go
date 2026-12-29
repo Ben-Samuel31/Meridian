@@ -116,7 +116,7 @@ type Run struct {
 	TargetID      uuid.UUID     `json:"target_id"`
 	OverallStatus string        `json:"overall_status"`
 	StartedAt     time.Time     `json:"started_at"`
-	FinishedAt    time.Time     `json:"finished_at"`
+	FinishedAt    time.Time     `json:"finished_at,omitzero"` // zero while running
 	Results       []LayerResult `json:"results"`
 	IncidentID    *uuid.UUID    `json:"incident_id,omitempty"`
 	Verdict       string        `json:"verdict,omitempty"`

@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype/zeronull"
 
 	"github.com/meridian-observability/meridian/internal/probe"
 	"github.com/meridian-observability/meridian/internal/scheduler"
@@ -263,7 +264,7 @@ SELECT r.id,r.target_id,r.overall_status,r.started_at,r.finished_at,COALESCE(r.e
 	for rows.Next() {
 		var r probe.Run
 		var x probe.LayerResult
-		_ = rows.Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, &r.FinishedAt, &r.ErrorReason, &x.Layer, &x.Status, &x.LatencyMS, &x.ErrorMessage, &x.CheckedAt)
+		_ = rows.Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, (*zeronull.Timestamptz)(&r.FinishedAt), &r.ErrorReason, &x.Layer, &x.Status, &x.LatencyMS, &x.ErrorMessage, &x.CheckedAt)
 		if len(out) == 0 || out[len(out)-1].ID != r.ID {
 			out = append(out, r)
 		}
@@ -279,7 +280,7 @@ SELECT r.id,r.target_id,r.overall_status,r.started_at,r.finished_at,COALESCE(r.e
 func (s *Store) Run(ctx context.Context, id uuid.UUID) (probe.Run, error) {
 	var r probe.Run
 	var steps []byte
-	err := s.pg.QueryRow(ctx, `SELECT id,target_id,overall_status,started_at,finished_at,steps,COALESCE(error_reason,'') FROM probe_runs WHERE id=$1`, id).Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, &r.FinishedAt, &steps, &r.ErrorReason)
+	err := s.pg.QueryRow(ctx, `SELECT id,target_id,overall_status,started_at,finished_at,steps,COALESCE(error_reason,'') FROM probe_runs WHERE id=$1`, id).Scan(&r.ID, &r.TargetID, &r.OverallStatus, &r.StartedAt, (*zeronull.Timestamptz)(&r.FinishedAt), &steps, &r.ErrorReason)
 	if err != nil {
 		return r, err
 	}

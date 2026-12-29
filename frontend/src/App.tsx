@@ -44,6 +44,7 @@ const runSummary = (run:Run) => {
   if (run.overall_status === 'error') return `Agent couldn't run this${run.error_reason ? `: ${run.error_reason}` : ''}`
   const failed = run.results?.find(result => result.status === 'fail')
   if (failed) return failed.error_message || `${layerNames[failed.layer]} check failed`
+  if (run.overall_status === 'running') return 'Check in progress'
   return run.overall_status === 'pass' ? 'All configured checks passed' : 'Probe did not complete'
 }
 
@@ -117,7 +118,8 @@ export default function App() {
       if (detail.config?.centralwatch) setScenarioLabel(target.id, detail.config.centralwatch)
       if (stale()) return
       setRuns(loadedRuns); setScenario(detail.config?.centralwatch || emptyCentralWatch); setConfigText(JSON.stringify(detail.config || defaultConfig(target.type),null,2)); setInterval(String(detail.target.schedule_interval_seconds || 0))
-      if (loadedRuns[0]) setTargetStatuses(previous => ({...previous,[target.id]:loadedRuns[0].overall_status}))
+      const finished = loadedRuns.find((run:Run) => run.overall_status !== 'running')
+      if (finished) setTargetStatuses(previous => ({...previous,[target.id]:finished.overall_status}))
       try { const value=await request(`/targets/${target.id}/slo`,token); if (stale()) return; setSLO(value); setSLOTarget(String(value.target_uptime_percent)); setSLOWindow(String(value.window_hours)) } catch(e) { if (stale()) return; if ((e as Error & {status?:number}).status===404) setSLO(null); else setError(`SLO: ${(e as Error).message}`) }
     } catch(e) { if (!stale()) setError((e as Error).message) } finally { if (!stale()) setBusy('') }
   }
