@@ -5,7 +5,7 @@ import { LikelyCauses, type Cause } from './LikelyCauses'
 import './analytics.css'
 import './slo.css'
 import './schedule.css'
-import Overview from './Overview'
+import Overview, { REFRESH_MS } from './Overview'
 import { CENTRALWATCH, CentralWatchFields, emptyCentralWatch, useCentralWatchLabels, type CentralWatch } from './CentralWatchFields'
 import { ScenarioSteps, statusClass, type ScenarioStep } from './ScenarioSteps'
 
@@ -77,7 +77,13 @@ export default function App() {
   const fetchJSON = useCallback((path:string) => request(path,token), [token])
   const [scenarioLabels,setScenarioLabel] = useCentralWatchLabels(targets, fetchJSON)
   const whereOf = (target:Target) => target.type===CENTRALWATCH ? scenarioLabels[target.id] ?? '' : safeHost(target.base_url)
-  const mergeStatuses = useCallback((statuses:Record<string,string>) => setTargetStatuses(previous => ({...previous,...statuses})), [])
+  const loadIncidents = useCallback(async () => {
+    if (!token) return
+    try { setIncidents(await request('/incidents',token)) } catch(e) { setError((e as Error).message) }
+  }, [token])
+  // The overview refreshes itself and shows incidents too, so both stay in step.
+  const overviewLoaded = useCallback((statuses:Record<string,string>) => { setTargetStatuses(previous => ({...previous,...statuses})); loadIncidents() }, [loadIncidents])
+  useEffect(() => { if (page!=='incidents') return; loadIncidents(); const id = window.setInterval(loadIncidents, REFRESH_MS); return () => window.clearInterval(id) }, [page,loadIncidents])
   const resetAdminPanels = () => { setShowAlertRules(false); setShowAgents(false); setShowTokens(false); setShowUsers(false); setShowAudit(false) }
   const closeAdminPanel = () => {}
   const openAdminPanel = async (panel:AdminPanel) => {
@@ -170,8 +176,10 @@ export default function App() {
   }
   const openIncident = async (incident:Incident) => {
     const target = targets.find(item => item.id === incident.target_id)
+    setPage('targets') // the run is shown with its target
     if (target) await selectTarget(target)
     await showRun({id:incident.run_id,target_id:incident.target_id,overall_status:'fail',started_at:incident.created_at})
+    document.querySelector('.investigation')?.scrollIntoView()
   }
   const saveSLO = async () => { if(!selected)return; setBusy('slo');setError('');try{await request(`/targets/${selected.id}/slo`,token,{method:'PUT',body:JSON.stringify({target_uptime_percent:Number(sloTarget),window_hours:Number(sloWindow)})});const value=await request(`/targets/${selected.id}/slo`,token);if(selectedID.current===selected.id)setSLO(value);setNotice('Reliability target saved.')}catch(e){setError(`SLO: ${(e as Error).message}`)}finally{setBusy('')} }
   const updateIncident = async (incident:Incident, action:'acknowledge'|'resolve', payload:{owner?:string;note:string}) => {
@@ -185,7 +193,7 @@ export default function App() {
     <header><div className="brand"><h1>Meridian</h1><span className={`user-role ${user?.role || 'loading'}`} title={user?.email}>{user?.role || 'loading'}</span></div><div className="actions">{canAdmin&&<button className="ghost" onClick={()=>setPage('operations')}>Operations</button>}<button className="ghost" onClick={async()=>{try{setMFAEnabled((await request('/auth/mfa/status',token)).enabled);setShowMFA(true)}catch(e){setError(`Security: ${(e as Error).message}`)}}}>Security</button><button className="ghost" onClick={signOut}>Sign out</button></div></header>
     <nav className="app-nav" aria-label="Primary navigation">{(['overview','targets','workflows','analytics','incidents',...(canAdmin?['admin'] as const:[])] as const).map(item=><button key={item} className={page===item?'active':''} onClick={async()=>{setPage(item);if(item==='admin'&&!adminPanel){setAdminPanel('alerts');setShowAlertRules(true)}if(item==='workflows'){setShowWorkflows(true);setWorkflows(await request('/workflows',token))}if(item==='analytics'){setShowAnalytics(true);setBusy('analytics');try{const [data,trend,layerData]=await Promise.all([request(`/analytics?hours=${analyticsHours}`,token),request(`/analytics/trends?hours=${analyticsHours}`,token),request(`/analytics/layers?hours=${analyticsHours}`,token)]);setAnalytics(data.targets);setTrends(trend.points);setLayers(layerData.layers)}finally{setBusy('')}}}}>{item}</button>)}</nav>
     {page==='operations'&&canAdmin&&<OperationsDashboard token={token}/>} 
-    {page==='overview'&&<Overview scenarioLabels={scenarioLabels} fetchJSON={fetchJSON} incidents={incidents} onStatuses={mergeStatuses} onOpenIncidents={()=>setPage('incidents')} onOpenTarget={id=>{const target=targets.find(t=>t.id===id);setPage('targets');if(target)selectTarget(target)}}/>}
+    {page==='overview'&&<Overview scenarioLabels={scenarioLabels} fetchJSON={fetchJSON} incidents={incidents} onStatuses={overviewLoaded} onOpenIncidents={()=>setPage('incidents')} onOpenTarget={id=>{const target=targets.find(t=>t.id===id);setPage('targets');if(target)selectTarget(target)}}/>}
     {page==='admin'&&<section className="admin-page"><div className="admin-menu"><h2>Administration</h2><p>Manage notifications, private agents, integration tokens, team access, and audit history.</p><div className="actions"><button className={adminPanel==='alerts'?'active':''} onClick={()=>openAdminPanel('alerts')}>Alert rules</button><button className={adminPanel==='agents'?'active':''} onClick={()=>openAdminPanel('agents')}>Agents</button><button className={adminPanel==='tokens'?'active':''} onClick={()=>openAdminPanel('tokens')}>API tokens</button><button className={adminPanel==='users'?'active':''} onClick={()=>openAdminPanel('users')}>Users</button><button className={adminPanel==='audit'?'active':''} onClick={()=>openAdminPanel('audit')}>Audit history</button></div></div><div className="admin-content">{!adminPanel&&<div className="admin-empty"><h3>Select a setting</h3><p>Choose an item on the left to manage it here.</p></div>}
       {showAlertRules&&<AlertRules targets={targets} rules={alertRules} busy={busy} onClose={closeAdminPanel} onCreate={async body=>{setBusy('alert-rule');try{await request('/alert-rules',token,{method:'POST',body:JSON.stringify(body)});setNotice('Alert rule saved.');await load()}catch(e){setError(`Alert rule: ${(e as Error).message}`)}finally{setBusy('')}}} onDelete={async id=>{setBusy(`alert-rule-${id}`);try{await request(`/alert-rules/${id}`,token,{method:'DELETE'});setNotice('Alert rule deleted.');await load()}catch(e){setError(`Alert rule: ${(e as Error).message}`)}finally{setBusy('')}}}/>} 
       {showAudit&&<AuditHistory events={audit} loading={busy==='audit'} onClose={closeAdminPanel}/>}

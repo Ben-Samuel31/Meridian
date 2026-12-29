@@ -17,6 +17,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 2 })
   const errors = []
   page.on('pageerror', (e) => errors.push(e.message))
+  await page.clock.install()
   await page.goto(dashboard)
   await page.getByLabel('Email').fill(process.env.MERIDIAN_E2E_ADMIN_EMAIL || 'admin@meridian.local')
   await page.getByLabel('Password').fill(process.env.MERIDIAN_E2E_ADMIN_PASSWORD || 'meridian-demo')
@@ -51,6 +52,20 @@ try {
   await page.screenshot({ path: `${outDir}/incidents.png`, fullPage: true })
   await outage.screenshot({ path: `${outDir}/outage-card.png` })
   await deploy.screenshot({ path: `${outDir}/deployment-card.png` })
+  // The page picks up changes by itself: an empty list, then the real one again.
+  await page.route('**/incidents', (route) => route.fulfill({ json: [], headers: { 'Access-Control-Allow-Origin': '*' } }))
+  await page.clock.fastForward(61_000)
+  await page.getByText('No incidents.').waitFor({ timeout: 5000 }).catch(() => fail('the incidents page does not refresh by itself'))
+  await page.unroute('**/incidents')
+  await page.clock.fastForward(61_000)
+
+  // The failed run opens on the page that shows it, and the run list says what failed.
+  await outage.getByRole('button', { name: 'View failed run' }).click()
+  await page.getByRole('heading', { name: 'Run details' }).waitFor({ timeout: 5000 }).catch(() => fail('View failed run does not show the run'))
+  await page.getByRole('button', { name: 'Back to runs' }).click({ timeout: 5000 }).catch(() => fail('the failed run cannot be closed'))
+  const listed = await page.locator('.run.fail').first().innerText({ timeout: 5000 }).catch(() => '')
+  if (!listed || listed.includes('did not complete')) fail(`the run list does not say what failed: ${listed}`)
+  await page.screenshot({ path: `${outDir}/failed-run.png` })
   if (errors.length) fail(`page errors: ${errors.join('; ')}`)
   if (!process.exitCode) console.log(`UI check passed: ${openCount} open outage incidents, deployment and data incidents shown; screenshots in ${outDir}`)
 } finally {

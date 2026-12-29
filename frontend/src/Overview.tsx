@@ -10,7 +10,7 @@ type TrendPoint = { at:string; uptime_percent:number; average_latency_ms:number;
 type LayerBreakdown = { layer:number; name:string; failures:number }
 type OverviewIncident = { id:string; target_id:string; target_name:string; failed_layer:number; status:string; owner?:string; failure_count?:number; created_at:string; last_seen_at?:string }
 
-const REFRESH_MS = 60_000
+export const REFRESH_MS = 60_000
 const layerNames: Record<number,string> = { 1:'L1 Connectivity', 2:'L2 Authentication', 3:'L3 Contract', 4:'L4 Data' }
 const statusRank: Record<string,number> = { fail:0, unknown:1, pass:2 }
 

@@ -357,8 +357,12 @@ func TestRunsResultsAndBaselines(t *testing.T) {
 	if _, err := s.Run(ctx, uuid.New()); err == nil {
 		t.Fatal("missing run")
 	}
-	if runs := must(s.ListRuns(ctx, tg.ID)); len(runs) != 2 || runs[0].ID != empty {
+	runs := must(s.ListRuns(ctx, tg.ID))
+	if len(runs) != 2 || runs[0].ID != empty || len(runs[0].Results) != 0 {
 		t.Fatalf("ListRuns newest first: %+v", runs)
+	}
+	if failed := runs[1].Results; len(failed) != 1 || failed[0].Layer != 2 || failed[0].Status != "fail" || failed[0].ErrorMessage != "401" {
+		t.Fatalf("ListRuns says what failed: %+v", failed)
 	}
 }
 
