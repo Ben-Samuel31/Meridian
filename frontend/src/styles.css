@@ -193,6 +193,8 @@ p.error, small.error { color: var(--red); }
 .run { display: grid; grid-template-columns: 88px minmax(0,1fr) auto; align-items: center; gap: 16px; }
 .run-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .empty { padding: 96px 24px; text-align: center; }
+/* The server writes its messages in lower case. */
+.run-text::first-letter, .run-summary strong::first-letter, .run-details > p::first-letter, .layer-card p::first-letter { text-transform: uppercase; }
 .run-details { display: grid; gap: 20px; }
 .run-summary { display: flex; align-items: baseline; gap: 16px; }
 .run-summary > div { display: grid; gap: 4px; }
