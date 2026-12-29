@@ -14,8 +14,9 @@ import (
 
 // WindowStats returns per-target run counts, uptime, and average run latency
 // (sum of layer latencies) for the trailing hours, ordered by target name.
+// Error runs say nothing about the API, so every count in this file skips them.
 func (s *Store) WindowStats(ctx context.Context, hours int) ([]store.TargetWindowStats, error) {
-	rows, err := s.pg.Query(ctx, `SELECT t.id,t.name,COUNT(r.id),COUNT(r.id) FILTER (WHERE r.overall_status='pass'),COUNT(r.id) FILTER (WHERE r.overall_status='fail'),COALESCE(AVG(x.latency),0) FROM targets t LEFT JOIN probe_runs r ON r.target_id=t.id AND r.started_at >= now() - ($1 * interval '1 hour') LEFT JOIN LATERAL (SELECT SUM(latency_ms) AS latency FROM probe_results WHERE run_id=r.id) x ON true GROUP BY t.id,t.name ORDER BY t.name`, hours)
+	rows, err := s.pg.Query(ctx, `SELECT t.id,t.name,COUNT(r.id),COUNT(r.id) FILTER (WHERE r.overall_status='pass'),COUNT(r.id) FILTER (WHERE r.overall_status='fail'),COALESCE(AVG(x.latency),0) FROM targets t LEFT JOIN probe_runs r ON r.target_id=t.id AND r.overall_status <> 'error' AND r.started_at >= now() - ($1 * interval '1 hour') LEFT JOIN LATERAL (SELECT SUM(latency_ms) AS latency FROM probe_results WHERE run_id=r.id) x ON true GROUP BY t.id,t.name ORDER BY t.name`, hours)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +53,9 @@ func (s *Store) TargetSummaries(ctx context.Context) map[uuid.UUID]probe.Target 
 	return out
 }
 
-// LatestRuns returns each target's most recent finished run. Errors yield an empty map.
+// LatestRuns returns each target's most recent finished run, which can be an
+// error run: the target is then neither healthy nor failing. Errors yield an
+// empty map.
 func (s *Store) LatestRuns(ctx context.Context) map[uuid.UUID]store.LatestRun {
 	out := map[uuid.UUID]store.LatestRun{}
 	if rows, err := s.pg.Query(ctx, `SELECT DISTINCT ON (target_id) target_id,overall_status,started_at FROM probe_runs WHERE overall_status <> 'running' ORDER BY target_id, started_at DESC`); err == nil {
@@ -92,7 +95,7 @@ func (s *Store) HourlyCounts(ctx context.Context, now time.Time, hours int) map[
 // SLOWindows returns every configured SLO with its run counts. Errors yield nil.
 func (s *Store) SLOWindows(ctx context.Context) []store.SLOWindow {
 	var out []store.SLOWindow
-	if rows, err := s.pg.Query(ctx, `SELECT s.target_id,s.target_uptime_percent,s.window_hours,x.total,x.passed FROM slo_targets s LEFT JOIN LATERAL (SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE overall_status='pass') AS passed FROM probe_runs r WHERE r.target_id=s.target_id AND r.started_at >= now() - (s.window_hours * interval '1 hour')) x ON true`); err == nil {
+	if rows, err := s.pg.Query(ctx, `SELECT s.target_id,s.target_uptime_percent,s.window_hours,x.total,x.passed FROM slo_targets s LEFT JOIN LATERAL (SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE overall_status='pass') AS passed FROM probe_runs r WHERE r.target_id=s.target_id AND r.overall_status <> 'error' AND r.started_at >= now() - (s.window_hours * interval '1 hour')) x ON true`); err == nil {
 		for rows.Next() {
 			var w store.SLOWindow
 			if rows.Scan(&w.TargetID, &w.TargetUptimePercent, &w.WindowHours, &w.Total, &w.Passed) == nil {
@@ -107,7 +110,7 @@ func (s *Store) SLOWindows(ctx context.Context) []store.SLOWindow {
 // Trends buckets runs by bucket ("hour" or "day") over the trailing hours,
 // optionally for one target (targetID "" means all).
 func (s *Store) Trends(ctx context.Context, bucket string, hours int, targetID string) ([]store.TrendPoint, error) {
-	rows, err := s.pg.Query(ctx, `SELECT date_trunc($1,started_at),COUNT(*),COUNT(*) FILTER (WHERE overall_status='pass'),COALESCE(AVG((SELECT SUM(latency_ms) FROM probe_results WHERE run_id=probe_runs.id)),0),COUNT(*) FILTER (WHERE overall_status='fail') FROM probe_runs WHERE started_at>=now()-($2*interval '1 hour') AND (NULLIF($3,'')::uuid IS NULL OR target_id=NULLIF($3,'')::uuid) GROUP BY 1 ORDER BY 1`, bucket, hours, targetID)
+	rows, err := s.pg.Query(ctx, `SELECT date_trunc($1,started_at),COUNT(*),COUNT(*) FILTER (WHERE overall_status='pass'),COALESCE(AVG((SELECT SUM(latency_ms) FROM probe_results WHERE run_id=probe_runs.id)),0),COUNT(*) FILTER (WHERE overall_status='fail') FROM probe_runs WHERE overall_status <> 'error' AND started_at>=now()-($2*interval '1 hour') AND (NULLIF($3,'')::uuid IS NULL OR target_id=NULLIF($3,'')::uuid) GROUP BY 1 ORDER BY 1`, bucket, hours, targetID)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +150,7 @@ func (s *Store) SLO(ctx context.Context, targetID uuid.UUID) (targetPercent floa
 // RunCounts returns a target's total and passed runs over the trailing hours
 // (zero on error).
 func (s *Store) RunCounts(ctx context.Context, targetID uuid.UUID, hours int) (total, passed int) {
-	_ = s.pg.QueryRow(ctx, `SELECT COUNT(*),COUNT(*) FILTER (WHERE overall_status='pass') FROM probe_runs WHERE target_id=$1 AND started_at >= now() - ($2 * interval '1 hour')`, targetID, hours).Scan(&total, &passed)
+	_ = s.pg.QueryRow(ctx, `SELECT COUNT(*),COUNT(*) FILTER (WHERE overall_status='pass') FROM probe_runs WHERE target_id=$1 AND overall_status <> 'error' AND started_at >= now() - ($2 * interval '1 hour')`, targetID, hours).Scan(&total, &passed)
 	return total, passed
 }
 

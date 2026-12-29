@@ -155,3 +155,13 @@
 .delivery-history{margin-top:18px;padding-top:14px;border-top:1px solid var(--border)}
 .delivery-history article{display:block;margin-top:8px}
 .delivery-history small{display:block;margin-top:4px;color:var(--text-tertiary);word-break:break-word}
+
+.scenario-steps ol { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-panel); }
+.scenario-steps li { display: grid; grid-template-columns: 44px 1fr auto; align-items: baseline; gap: 12px; padding: 9px 12px; }
+.scenario-steps li + li { border-top: 1px solid var(--border); }
+.scenario-steps li > div { min-width: 0; overflow-wrap: anywhere; }
+.scenario-steps strong { font-size: .82rem; font-weight: 600; }
+.scenario-steps small { color: var(--text-tertiary); font-size: .72rem; }
+.scenario-steps div small { margin-left: 8px; }
+.scenario-steps li > small { font-family: var(--font-mono); }
+.scenario-steps p:not(.eyebrow) { margin: 4px 0 0; font-size: .78rem; }

@@ -106,6 +106,7 @@ type Scheduler interface {
 type Prober interface {
 	Execute(ctx context.Context, targetID uuid.UUID, trigger string) (probe.Run, error)
 	RecordAgentRun(ctx context.Context, in probe.AgentRun) (uuid.UUID, error)
+	RecordScenarioRun(ctx context.Context, in probe.ScenarioRun) (id uuid.UUID, created bool, err error)
 }
 
 // AlertTester sends a test notification for an alert rule (alert.Dispatcher).

@@ -89,6 +89,7 @@ func (s *Server) router() *gin.Engine {
 	agent.POST("/heartbeat", s.agentHeartbeat)
 	agent.GET("/assignments", s.agentAssignments)
 	agent.POST("/runs", s.agentRun)
+	agent.POST("/scenario-runs", s.agentScenarioRun)
 	api := r.Group("/")
 	api.Use(s.auth())
 	api.GET("/auth/me", s.me)

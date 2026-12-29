@@ -31,6 +31,22 @@ One store query, `AttributionEvidence`, loads all of this. If it fails, the
 incident is still recorded and alerted, with a single low-confidence cause
 based on the failed layer alone.
 
+### Failed layer of a CentralWatch scenario
+
+A CentralWatch agent reports steps, not layers. The first failed step decides,
+and within it the first matching row wins (`ScenarioLayers` in
+`internal/probe/scenario.go`):
+
+| Layer | When |
+|---|---|
+| L1 | The request got no readable response (`transport_failed`). |
+| L2 | HTTP 401 or 403, unless a status check on that step passed; or a failed `oauth_token` check. |
+| L3 | A failed `status`, `status_one_of`, `matches_json_schema`, `matches_openapi_response`, `schema_shape` or `graphql_no_errors` check. |
+| L4 | Anything else, including a check kind Meridian does not know. |
+
+Setup steps follow the same rules. Runs with outcome `error` have no layers and
+are never used as evidence.
+
 ## Candidate causes
 
 Three kinds of cause compete.

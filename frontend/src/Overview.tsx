@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { LineChart, Line, BarChart, Bar, ResponsiveContainer, Tooltip, XAxis, YAxis, CartesianGrid } from 'recharts'
 import './overview.css'
+import { statusClass } from './ScenarioSteps'
 
 type Bucket = { at:string; passed:number; failed:number }
 type OverviewTarget = { id:string; name:string; type:string; base_url:string; latest_status:string; last_checked_at?:string|null; runs:number; uptime_percent:number; average_latency_ms:number; slo:{target_uptime_percent:number;window_hours:number;state:string}|null; buckets:Bucket[] }
@@ -75,8 +76,8 @@ export default function Overview({scenarioLabels,fetchJSON,incidents,onOpenTarge
     <section className="ov-panel">
       <div className="ov-heading"><div><p className="eyebrow">Service health · last 24h</p><h2>Targets</h2></div><div className="ov-legend"><span><i className="pass"/>Pass</span><span><i className="mixed"/>Mixed</span><span><i className="fail"/>Fail</span><span><i className="none"/>No runs</span></div></div>
       {sorted.length === 0 ? <p className="muted">Add a target on the Targets tab to start monitoring.</p> : <div className="ov-health">
-        {sorted.map(target => <button key={target.id} className={`ov-card ${target.latest_status}`} onClick={() => onOpenTarget(target.id)} title={`Open ${target.name}`}>
-          <div className="ov-card-top"><span className={`status-dot ${target.latest_status}`}/><strong>{target.name}</strong>{target.slo && target.slo.state !== 'no_data' && <span className={`ov-slo ${target.slo.state}`}>SLO {target.slo.state.replace('_',' ')}</span>}</div>
+        {sorted.map(target => <button key={target.id} className={`ov-card ${statusClass(target.latest_status)}`} onClick={() => onOpenTarget(target.id)} title={`Open ${target.name}`}>
+          <div className="ov-card-top"><span className={`status-dot ${statusClass(target.latest_status)}`}/><strong>{target.name}</strong>{target.slo && target.slo.state !== 'no_data' && <span className={`ov-slo ${target.slo.state}`}>SLO {target.slo.state.replace('_',' ')}</span>}</div>
           <small className="ov-host">{target.type.toUpperCase()} · {scenarioLabels[target.id] ?? host(target.base_url)}</small>
           <div className="ov-strip" aria-label="Hourly results for the last 24 hours">{target.buckets.map(b => <i key={b.at} className={bucketClass(b)} title={`${new Date(b.at).toLocaleString()}: ${b.passed} passed, ${b.failed} failed`}/>)}</div>
           <div className="ov-card-stats"><span>{target.runs ? pct(target.uptime_percent) : '—'} <small>uptime</small></span><span>{target.runs ? `${target.average_latency_ms} ms` : '—'} <small>avg</small></span><span><small>checked</small> {ago(target.last_checked_at, now)}</span></div>
