@@ -85,7 +85,7 @@ func (s *Server) overview(c *gin.Context) {
 		slos[w.TargetID] = gin.H{"target_uptime_percent": w.TargetUptimePercent, "window_hours": w.WindowHours, "state": state}
 	}
 
-	var passing, failing, noData, runs, failedRuns, sloBreached, sloAtRisk int
+	var passing, failing, unmonitored, noData, runs, failedRuns, sloBreached, sloAtRisk int
 	var latencyWeighted float64
 	out := []gin.H{}
 	for _, st := range stats {
@@ -97,10 +97,13 @@ func (s *Server) overview(c *gin.Context) {
 			at := l.At
 			lastChecked = &at
 		}
-		switch status {
-		case "pass":
+		m := meta[st.ID]
+		switch {
+		case m.UnmonitoredSince != nil: // its last status may no longer be true
+			unmonitored++
+		case status == "pass":
 			passing++
-		case "fail":
+		case status == "fail":
 			failing++
 		default:
 			noData++
@@ -118,15 +121,14 @@ func (s *Server) overview(c *gin.Context) {
 				sloAtRisk++
 			}
 		}
-		m := meta[st.ID]
-		out = append(out, gin.H{"id": st.ID, "name": st.Name, "type": m.Type, "base_url": m.BaseURL, "latest_status": status, "last_checked_at": lastChecked, "runs": st.Runs, "uptime_percent": st.UptimePercent, "average_latency_ms": st.AverageLatencyMS, "slo": slo, "buckets": fillBuckets(buckets[st.ID], now)})
+		out = append(out, gin.H{"id": st.ID, "name": st.Name, "type": m.Type, "base_url": m.BaseURL, "latest_status": status, "last_checked_at": lastChecked, "unmonitored_since": m.UnmonitoredSince, "runs": st.Runs, "uptime_percent": st.UptimePercent, "average_latency_ms": st.AverageLatencyMS, "slo": slo, "buckets": fillBuckets(buckets[st.ID], now)})
 	}
 	uptime, avgLatency := float64(0), 0
 	if runs > 0 {
 		uptime = float64(runs-failedRuns) * 100 / float64(runs)
 		avgLatency = int(latencyWeighted / float64(runs))
 	}
-	c.JSON(200, gin.H{"generated_at": now, "window_hours": hours, "totals": gin.H{"targets": len(stats), "passing": passing, "failing": failing, "no_data": noData, "runs": runs, "failed_runs": failedRuns, "uptime_percent": uptime, "average_latency_ms": avgLatency, "slo_breached": sloBreached, "slo_at_risk": sloAtRisk}, "targets": out})
+	c.JSON(200, gin.H{"generated_at": now, "window_hours": hours, "totals": gin.H{"targets": len(stats), "passing": passing, "failing": failing, "unmonitored": unmonitored, "no_data": noData, "runs": runs, "failed_runs": failedRuns, "uptime_percent": uptime, "average_latency_ms": avgLatency, "slo_breached": sloBreached, "slo_at_risk": sloAtRisk}, "targets": out})
 }
 
 func (s *Server) analyticsTrends(c *gin.Context) {

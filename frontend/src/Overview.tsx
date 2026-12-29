@@ -4,12 +4,14 @@ import { ms, pct, plural, statusText, typeName } from './format'
 import { statusClass } from './ScenarioSteps'
 
 type Bucket = { at:string; passed:number; failed:number }
-type OverviewTarget = { id:string; name:string; type:string; base_url:string; latest_status:string; last_checked_at?:string|null; runs:number; uptime_percent:number; average_latency_ms:number; slo:{target_uptime_percent:number;window_hours:number;state:string}|null; buckets:Bucket[] }
-type OverviewData = { generated_at:string; window_hours:number; totals:{targets:number;passing:number;failing:number;no_data:number;runs:number;failed_runs:number;uptime_percent:number;average_latency_ms:number;slo_breached:number;slo_at_risk:number}; targets:OverviewTarget[] }
+type OverviewTarget = { id:string; name:string; type:string; base_url:string; latest_status:string; last_checked_at?:string|null; unmonitored_since?:string|null; runs:number; uptime_percent:number; average_latency_ms:number; slo:{target_uptime_percent:number;window_hours:number;state:string}|null; buckets:Bucket[] }
+type OverviewData = { generated_at:string; window_hours:number; totals:{targets:number;passing:number;failing:number;unmonitored:number;no_data:number;runs:number;failed_runs:number;uptime_percent:number;average_latency_ms:number;slo_breached:number;slo_at_risk:number}; targets:OverviewTarget[] }
 type OverviewIncident = { id:string; target_id:string; target_name:string; failed_layer:number; status:string; owner?:string; failure_count?:number; created_at:string; last_seen_at?:string }
 
 export const REFRESH_MS = 60_000
-const statusRank: Record<string,number> = { fail:0, unknown:1, pass:2 }
+const statusRank: Record<string,number> = { fail:0, unmonitored:1, unknown:2, pass:3 }
+// The last status may no longer be true once results have stopped.
+const shownStatus = (t:OverviewTarget) => t.unmonitored_since ? 'unmonitored' : t.latest_status
 
 function host(url:string) { try { return new URL(url).host } catch { return url } }
 function ago(value?:string|null, now=Date.now()) {
@@ -40,17 +42,18 @@ export default function Overview({scenarioLabels,fetchJSON,incidents,onOpenTarge
 
   const active = useMemo(() => incidents.filter(i => i.status !== 'resolved'), [incidents])
   const openCount = active.filter(i => i.status === 'open').length
-  const sorted = useMemo(() => [...(data?.targets ?? [])].sort((a,b) => (statusRank[a.latest_status] ?? 1) - (statusRank[b.latest_status] ?? 1) || a.uptime_percent - b.uptime_percent || a.name.localeCompare(b.name)), [data])
+  const sorted = useMemo(() => [...(data?.targets ?? [])].sort((a,b) => (statusRank[shownStatus(a)] ?? 2) - (statusRank[shownStatus(b)] ?? 2) || a.uptime_percent - b.uptime_percent || a.name.localeCompare(b.name)), [data])
 
   if (!data) return <section className="overview">{error ? <div className="ov-banner fail"><span className="status-dot"/><div><h2>Could not load the overview</h2><p>{error}</p></div><button className="secondary compact" onClick={load}>Retry</button></div> : <p className="muted">Loading…</p>}</section>
 
   const t = data.totals
-  const tone = t.failing > 0 || openCount > 0 ? 'fail' : t.targets === 0 || t.passing === 0 ? 'unknown' : t.slo_breached > 0 || t.slo_at_risk > 0 || active.length > 0 ? 'warn' : 'pass'
+  const tone = t.failing > 0 || openCount > 0 ? 'fail' : t.unmonitored > 0 ? 'warn' : t.targets === 0 || t.passing === 0 ? 'unknown' : t.slo_breached > 0 || t.slo_at_risk > 0 || active.length > 0 ? 'warn' : 'pass'
   const headline = t.targets === 0 ? 'No targets yet'
     : t.failing > 0 ? `${t.failing} of ${plural(t.targets,'target')} failing`
+    : t.unmonitored > 0 ? `${plural(t.unmonitored,'target')} not being monitored`
     : t.passing === 0 ? 'Waiting for the first results'
     : t.passing === 1 ? 'The one checked target is passing' : `All ${t.passing} checked targets are passing`
-  const subline = [openCount ? plural(openCount,'open incident') : '', active.length - openCount ? `${active.length - openCount} acknowledged` : '', t.no_data && t.targets ? `${t.no_data} without a recent result` : ''].filter(Boolean).join(' · ') || 'No active incidents'
+  const subline = [t.unmonitored ? (t.failing ? `${t.unmonitored} not being monitored` : 'The agent has stopped sending results') : '', openCount ? plural(openCount,'open incident') : '', active.length - openCount ? `${active.length - openCount} acknowledged` : '', t.no_data && t.targets ? `${t.no_data} without a recent result` : ''].filter(Boolean).join(' · ') || 'No active incidents'
 
   return <section className="overview">
     <div className={`ov-banner ${tone}`} role="status">
@@ -71,7 +74,7 @@ export default function Overview({scenarioLabels,fetchJSON,incidents,onOpenTarge
       <div className="section-heading"><h2>Targets</h2><div className="legend"><span><i className="pass"/>Passed</span><span><i className="mixed"/>Some failed</span><span><i className="fail"/>Failed</span><span><i/>No runs</span></div></div>
       {sorted.length === 0 ? <p className="muted">Add one on the Targets page to start monitoring.</p> : <div className="target-table">
         {sorted.map(target => <button key={target.id} className="target-row" onClick={() => onOpenTarget(target.id)}>
-          <span className={`status-dot ${statusClass(target.latest_status)}`} role="img" aria-label={statusText(target.latest_status)}/>
+          <span className={`status-dot ${statusClass(shownStatus(target))}`} role="img" aria-label={statusText(shownStatus(target))}/>
           <span className="target-name"><strong>{target.name}</strong><small>{scenarioLabels[target.id] ?? (host(target.base_url) || typeName(target.type))}</small></span>
           <span className="strip" role="img" aria-label={`Last 24 hours: ${target.buckets.filter(b=>b.failed).length} hours with failures`}>{target.buckets.map(b => <i key={b.at} className={bucketClass(b)} title={`${new Date(b.at).toLocaleString([], {month:'short',day:'numeric',hour:'numeric'})}: ${b.passed} passed, ${b.failed} failed`}/>)}</span>
           <span className="figure">{target.runs ? pct(target.uptime_percent) : '–'}<small>uptime</small></span>

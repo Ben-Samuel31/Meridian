@@ -170,6 +170,43 @@ func (s *Store) RecordDelivery(ctx context.Context, d alert.Delivery) {
 	_, _ = s.pg.Exec(ctx, `INSERT INTO alert_deliveries(rule_id,incident_id,channel,status,attempt,response_status,error_message) VALUES($1,$2,$3,$4,$5,NULLIF($6,0),NULLIF($7,''))`, d.RuleID, d.IncidentID, d.Channel, d.Status, d.Attempt, d.ResponseStatus, d.Message)
 }
 
+// MonitoringChanges implements alert.Store. An agent's target has stopped when
+// no pass or fail arrived for three intervals, and at least five minutes. Both
+// states change in this statement, so each change is returned once, also with
+// several servers.
+func (s *Store) MonitoringChanges(ctx context.Context, now, upSince time.Time) ([]alert.MonitoringChange, error) {
+	rows, err := s.pg.Query(ctx, `
+WITH stopped AS (
+  UPDATE targets t SET unmonitored_since=GREATEST(t.watched_from,t.last_result_at)
+    FROM agents a
+   WHERE a.id=t.agent_id AND t.schedule_interval_seconds > 0 AND t.unmonitored_since IS NULL
+     AND GREATEST(t.watched_from,t.last_result_at,$2::timestamptz) < $1::timestamptz - GREATEST(3*t.schedule_interval_seconds,300) * interval '1 second'
+  RETURNING t.id,t.name,a.id AS agent_id,a.name AS agent,true AS stopped,
+    a.revoked_at IS NULL AND COALESCE(a.last_seen_at > $1::timestamptz - interval '2 minutes',false) AS connected),
+resumed AS (
+  UPDATE targets t SET unmonitored_since=NULL
+    FROM agents a
+   WHERE a.id=t.agent_id AND t.last_result_at > t.unmonitored_since
+  RETURNING t.id,t.name,a.id,a.name,false,true)
+SELECT r.id,r.name,r.webhook_url,r.email_to,c.name,c.agent_id,c.agent,c.stopped,c.connected
+  FROM (SELECT * FROM stopped UNION ALL SELECT * FROM resumed) c
+  JOIN alert_rules r ON r.target_id=c.id AND r.enabled
+ ORDER BY c.name,r.created_at`, now, upSince)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []alert.MonitoringChange
+	for rows.Next() {
+		var c alert.MonitoringChange
+		if err := rows.Scan(&c.Rule.ID, &c.Rule.Name, &c.Rule.Webhook, &c.Rule.EmailTo, &c.Target, &c.AgentID, &c.Agent, &c.Stopped, &c.Connected); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 // PlaintextWebhookRules implements alert.Store.
 func (s *Store) PlaintextWebhookRules(ctx context.Context) ([]alert.Rule, error) {
 	rows, err := s.pg.Query(ctx, `SELECT id,webhook_url FROM alert_rules WHERE webhook_url NOT LIKE 'enc:v1:%'`)

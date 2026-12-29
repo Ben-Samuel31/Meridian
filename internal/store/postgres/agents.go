@@ -49,11 +49,11 @@ func (s *Store) AgentActive(ctx context.Context, id uuid.UUID) (bool, error) {
 	return active, err
 }
 
-// AssignAgent sets (or with nil, clears) a target's private agent and returns
-// the target's schedule interval in seconds.
+// AssignAgent sets (or with nil, clears) a target's private agent, restarts the
+// wait for results, and returns the target's schedule interval in seconds.
 func (s *Store) AssignAgent(ctx context.Context, targetID uuid.UUID, agentID *uuid.UUID) (int, error) {
 	var interval int
-	err := s.pg.QueryRow(ctx, `UPDATE targets SET agent_id=$1 WHERE id=$2 RETURNING schedule_interval_seconds`, agentID, targetID).Scan(&interval)
+	err := s.pg.QueryRow(ctx, `UPDATE targets SET agent_id=$1::uuid,watched_from=now(),unmonitored_since=CASE WHEN $1::uuid IS NOT NULL THEN unmonitored_since END WHERE id=$2 RETURNING schedule_interval_seconds`, agentID, targetID).Scan(&interval)
 	return interval, err
 }
 

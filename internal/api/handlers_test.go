@@ -34,6 +34,7 @@ type fakeStore struct {
 	deploys  []string // target/version/source/delivery of recorded deployments
 
 	erroring    uuid.UUID // target whose latest run is an error run
+	passing     uuid.UUID // target whose latest run passed
 	targetErr   error
 	assignments int // AssignAgent calls
 }
@@ -775,7 +776,7 @@ func (f *fakeStore) WindowStats(context.Context, int) ([]store.TargetWindowStats
 }
 func (f *fakeStore) TargetSummaries(context.Context) map[uuid.UUID]probe.Target { return f.targets }
 func (f *fakeStore) LatestRuns(context.Context) map[uuid.UUID]store.LatestRun {
-	return map[uuid.UUID]store.LatestRun{f.erroring: {Status: probe.StatusError, At: time.Now()}}
+	return map[uuid.UUID]store.LatestRun{f.erroring: {Status: probe.StatusError, At: time.Now()}, f.passing: {Status: probe.StatusPass, At: time.Now()}}
 }
 func (f *fakeStore) HourlyCounts(context.Context, time.Time, int) map[uuid.UUID]map[int][2]int {
 	return nil
@@ -792,6 +793,24 @@ func TestErrorRunLooksNeitherHealthyNorFailing(t *testing.T) {
 	}
 	if got := body["targets"].([]any)[0].(map[string]any)["latest_status"]; got != "error" {
 		t.Fatalf("latest_status %v", got)
+	}
+}
+
+func TestOverviewDoesNotCallAnUnmonitoredTargetHealthy(t *testing.T) {
+	h := newHarness(t)
+	id := h.centralWatchTarget()
+	since := time.Now()
+	target := h.db.targets[id]
+	target.UnmonitoredSince = &since
+	h.db.targets[id] = target
+	h.db.passing = id
+	_, body := h.do("GET", "/overview", h.session("viewer"), "")
+	totals := body["totals"].(map[string]any)
+	if totals["unmonitored"] != 1.0 || totals["passing"] != 0.0 || totals["no_data"] != 0.0 {
+		t.Fatalf("%v", totals)
+	}
+	if body["targets"].([]any)[0].(map[string]any)["unmonitored_since"] == nil {
+		t.Fatal("unmonitored_since is missing")
 	}
 }
 

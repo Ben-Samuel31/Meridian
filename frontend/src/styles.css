@@ -110,7 +110,7 @@ summary span { margin-left: 8px; color: var(--text-tertiary); font-size: 13px; }
 .status::before, .status-dot { content: ''; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--text-tertiary); }
 .status.pass::before, .status.resolved::before, .status-dot.pass, .ov-banner.pass .status-dot { background: var(--green); }
 .status.fail::before, .status.open::before, .status-dot.fail, .ov-banner.fail .status-dot { background: var(--red); }
-.status.acknowledged::before, .ov-banner.warn .status-dot { background: var(--amber); }
+.status.acknowledged::before, .status-dot.unmonitored, .ov-banner.warn .status-dot { background: var(--amber); }
 .status.skip::before, .status.not_configured::before { background: transparent; border: 1.5px solid var(--text-tertiary); }
 .status.fail, .status.open { color: var(--red); }
 
@@ -183,7 +183,7 @@ p.error, small.error { color: var(--red); }
 .detail-title h2 { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; font-size: 18px; }
 .health { display: inline-flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 13px; font-weight: 400; }
 .health::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--text-tertiary); }
-.health.pass::before { background: var(--green); } .health.fail::before { background: var(--red); } .health.fail { color: var(--red); }
+.health.pass::before { background: var(--green); } .health.fail::before { background: var(--red); } .health.fail { color: var(--red); } .health.unmonitored::before { background: var(--amber); }
 .slo-status.on_track { color: var(--green); } .slo-status.at_risk { color: var(--amber); } .slo-status.breached { color: var(--red); }
 .config { padding: 16px 0; border-top: 1px solid var(--border); }
 .config .stack { max-width: 480px; margin-top: 16px; } .config .stack button { justify-self: start; }

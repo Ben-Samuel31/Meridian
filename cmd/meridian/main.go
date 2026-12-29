@@ -75,6 +75,7 @@ func main() {
 		Client:    client,
 	})
 	go srv.RunRetention(ctx)
+	go alerts.WatchMonitoring(ctx)
 
 	server := &http.Server{Addr: ":" + cfg.Port, Handler: srv.Handler()}
 	go func() {

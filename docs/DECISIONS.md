@@ -362,3 +362,29 @@ Task 3 replaces the fixed "deployment in the last 30 minutes" rule with
   hide a failure.
 - **Downgrading.** An older server counts `error` runs as runs that did not
   pass. Delete these targets before going back, as in D17.
+
+## D19. A target can stop being monitored
+
+- **Watch the target, not the agent.** "No pass or fail for three intervals, at
+  least five minutes" covers a stopped machine, a revoked key and an agent that
+  only sends `error` runs with one rule. An agent's last contact covers only the
+  first.
+- **The server's clock decides.** `targets.last_result_at` is set when a pass or
+  fail arrives (migration 006), because run times come from the agent's clock.
+  A probe that the server runs itself does not count.
+- **Changing the agent or the schedule restarts the wait** (`watched_from`).
+  Only a result ends the state, so a new agent must prove itself. Switching
+  monitoring off clears the state without an alert.
+- **Not an incident.** Nothing is known about the API, so it opens and resolves
+  none and stays out of uptime. The overview counts such a target as neither
+  passing nor failing.
+- **Downtime of Meridian is forgiven.** Waiting restarts when the server starts,
+  and when its 30-second check did not succeed for 90 seconds, for example after
+  a laptop slept or the database was away. A server that restarts more often
+  than the wait never alerts.
+- **State first, then the message.** One statement changes the state and returns
+  the changes, so restarts and several servers do not repeat an alert. A crash
+  right after it, or three failed deliveries, loses the message; the dashboard
+  still shows the state.
+- **One message per agent and destination.** Each rule keeps the delivery in its
+  own history. Failure thresholds do not apply.

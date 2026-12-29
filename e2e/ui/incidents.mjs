@@ -68,6 +68,14 @@ try {
   const listed = await page.locator('.run.fail').first().innerText({ timeout: 5000 }).catch(() => '')
   if (!listed || listed.includes('did not complete')) fail(`the run list does not say what failed: ${listed}`)
   await page.screenshot({ path: `${outDir}/failed-run.png` })
+
+  // A target whose agent went silent is not called healthy, whatever its last run says.
+  const since = new Date(Date.now() - 3_600_000).toISOString()
+  const silence = async (route, change) => { const response = await route.fetch(); await route.fulfill({ response, json: change(await response.json()) }) }
+  await page.route('**/overview', (route) => silence(route, (body) => ({ ...body, totals: { ...body.totals, failing: 0, unmonitored: 1 }, targets: body.targets.map((t, i) => (i ? t : { ...t, latest_status: 'pass', unmonitored_since: since })) })))
+  await page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name: 'overview' }).click()
+  await page.getByRole('heading', { name: '1 target not being monitored' }).waitFor({ timeout: 5000 }).catch(() => fail('the overview does not say that monitoring stopped'))
+  if (await page.getByRole('img', { name: 'Not monitored' }).count() !== 1) fail('the silent target is not marked')
   if (errors.length) fail(`page errors: ${errors.join('; ')}`)
   if (!process.exitCode) console.log(`UI check passed: ${openCount} open outage incidents, deployment and data incidents shown; screenshots in ${outDir}`)
 } finally {
