@@ -1,17 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { LineChart, Line, BarChart, Bar, ResponsiveContainer, Tooltip, XAxis, YAxis, CartesianGrid } from 'recharts'
-import './overview.css'
+import { LayerBars, LayerTrack, TrendLines, layerNames, type LayerBreakdown, type TrendPoint } from './charts'
+import { ms, pct, plural, statusText, typeName } from './format'
 import { statusClass } from './ScenarioSteps'
 
 type Bucket = { at:string; passed:number; failed:number }
 type OverviewTarget = { id:string; name:string; type:string; base_url:string; latest_status:string; last_checked_at?:string|null; runs:number; uptime_percent:number; average_latency_ms:number; slo:{target_uptime_percent:number;window_hours:number;state:string}|null; buckets:Bucket[] }
 type OverviewData = { generated_at:string; window_hours:number; totals:{targets:number;passing:number;failing:number;no_data:number;runs:number;failed_runs:number;uptime_percent:number;average_latency_ms:number;slo_breached:number;slo_at_risk:number}; targets:OverviewTarget[] }
-type TrendPoint = { at:string; uptime_percent:number; average_latency_ms:number; failed:number }
-type LayerBreakdown = { layer:number; name:string; failures:number }
 type OverviewIncident = { id:string; target_id:string; target_name:string; failed_layer:number; status:string; owner?:string; failure_count?:number; created_at:string; last_seen_at?:string }
 
 export const REFRESH_MS = 60_000
-const layerNames: Record<number,string> = { 1:'L1 Connectivity', 2:'L2 Authentication', 3:'L3 Contract', 4:'L4 Data' }
 const statusRank: Record<string,number> = { fail:0, unknown:1, pass:2 }
 
 function host(url:string) { try { return new URL(url).host } catch { return url } }
@@ -24,7 +21,6 @@ function ago(value?:string|null, now=Date.now()) {
   return `${Math.floor(s/86400)}d ago`
 }
 function bucketClass(b:Bucket) { return b.failed && b.passed ? 'mixed' : b.failed ? 'fail' : b.passed ? 'pass' : 'none' }
-const pct = (value:number) => `${value.toFixed(value === 100 ? 0 : 2)}%`
 
 export default function Overview({scenarioLabels,fetchJSON,incidents,onOpenTarget,onOpenIncidents,onStatuses}:{scenarioLabels:Record<string,string>;fetchJSON:(path:string)=>Promise<any>;incidents:OverviewIncident[];onOpenTarget:(id:string)=>void;onOpenIncidents:()=>void;onStatuses?:(statuses:Record<string,string>)=>void}) {
   const [data,setData] = useState<OverviewData|null>(null), [trends,setTrends] = useState<TrendPoint[]>([]), [layers,setLayers] = useState<LayerBreakdown[]>([])
@@ -46,85 +42,61 @@ export default function Overview({scenarioLabels,fetchJSON,incidents,onOpenTarge
   const openCount = active.filter(i => i.status === 'open').length
   const sorted = useMemo(() => [...(data?.targets ?? [])].sort((a,b) => (statusRank[a.latest_status] ?? 1) - (statusRank[b.latest_status] ?? 1) || a.uptime_percent - b.uptime_percent || a.name.localeCompare(b.name)), [data])
 
-  if (!data) return <section className="overview">{error ? <div className="ov-banner fail"><span className="ov-banner-dot"/><div><strong>Could not load the overview</strong><small>{error}</small></div><button className="secondary compact" onClick={load}>Retry</button></div> : <p className="muted ov-loading">Loading fleet health...</p>}</section>
+  if (!data) return <section className="overview">{error ? <div className="ov-banner fail"><span className="status-dot"/><div><h2>Could not load the overview</h2><p>{error}</p></div><button className="secondary compact" onClick={load}>Retry</button></div> : <p className="muted">Loading…</p>}</section>
 
   const t = data.totals
   const tone = t.failing > 0 || openCount > 0 ? 'fail' : t.targets === 0 || t.passing === 0 ? 'unknown' : t.slo_breached > 0 || t.slo_at_risk > 0 || active.length > 0 ? 'warn' : 'pass'
-  const headline = t.targets === 0 ? 'No targets are being monitored yet'
-    : t.failing > 0 ? `${t.failing} of ${t.targets} target${t.targets===1?'':'s'} failing`
-    : t.passing === 0 ? 'Waiting for the first probe results'
-    : `All ${t.passing} checked target${t.passing===1?'':'s'} passing`
-  const subline = [openCount ? `${openCount} open incident${openCount===1?'':'s'}` : '', active.length - openCount ? `${active.length - openCount} acknowledged` : '', t.no_data && t.targets ? `${t.no_data} without results` : ''].filter(Boolean).join(' · ') || 'No active incidents'
-  const uptimeTone = t.runs === 0 ? '' : t.uptime_percent >= 99 ? 'good' : t.uptime_percent >= 95 ? 'warn' : 'bad'
+  const headline = t.targets === 0 ? 'No targets yet'
+    : t.failing > 0 ? `${t.failing} of ${plural(t.targets,'target')} failing`
+    : t.passing === 0 ? 'Waiting for the first results'
+    : t.passing === 1 ? 'The one checked target is passing' : `All ${t.passing} checked targets are passing`
+  const subline = [openCount ? plural(openCount,'open incident') : '', active.length - openCount ? `${active.length - openCount} acknowledged` : '', t.no_data && t.targets ? `${t.no_data} without a recent result` : ''].filter(Boolean).join(' · ') || 'No active incidents'
 
   return <section className="overview">
     <div className={`ov-banner ${tone}`} role="status">
-      <span className="ov-banner-dot"/>
-      <div><strong>{headline}</strong><small>{subline}</small></div>
-      <small className="ov-updated">{error ? `Refresh failed: ${error}` : `Updated ${ago(data.generated_at, now)}`}</small>
-      <button className="secondary compact" onClick={load} disabled={loading}>{loading ? 'Refreshing...' : 'Refresh'}</button>
+      <span className="status-dot"/>
+      <div><h2>{headline}</h2><p>{subline}</p></div>
+      <small>{error ? `Refresh failed: ${error}` : `Updated ${ago(data.generated_at, now)}`}</small>
+      <button className="secondary compact" onClick={load} disabled={loading}>{loading ? 'Refreshing…' : 'Refresh'}</button>
     </div>
 
-    <div className="ov-kpis">
-      <article><small>Targets</small><strong>{t.targets}</strong><span><b className="good">{t.passing} up</b> · <b className={t.failing?'bad':''}>{t.failing} down</b> · {t.no_data} no data</span></article>
-      <article><small>Uptime · 24h</small><strong className={uptimeTone}>{t.runs ? pct(t.uptime_percent) : '—'}</strong><span>{t.runs} runs · {t.failed_runs} failed</span></article>
-      <article><small>Avg latency · 24h</small><strong>{t.runs ? `${t.average_latency_ms} ms` : '—'}</strong><span>All layers, per run</span></article>
-      <article><small>Active incidents</small><strong className={openCount?'bad':active.length?'warn':''}>{active.length}</strong><span>{openCount} open · {active.length-openCount} acknowledged</span></article>
-      <article><small>SLOs</small><strong className={t.slo_breached?'bad':t.slo_at_risk?'warn':''}>{t.slo_breached + t.slo_at_risk}</strong><span>{t.slo_breached} breached · {t.slo_at_risk} at risk</span></article>
+    <div className="stats">
+      <article><small>Uptime, last 24 hours</small><strong className={t.runs && t.uptime_percent < 95 ? 'bad' : ''}>{t.runs ? pct(t.uptime_percent) : '–'}</strong><span>{t.failed_runs} of {plural(t.runs,'run')} failed</span></article>
+      <article><small>Average latency</small><strong>{t.runs ? ms(t.average_latency_ms) : '–'}</strong><span>Per run, all layers</span></article>
+      <article><small>Active incidents</small><strong className={openCount?'bad':''}>{active.length}</strong><span>{openCount} open, {active.length-openCount} acknowledged</span></article>
+      <article><small>Objectives at risk</small><strong className={t.slo_breached?'bad':t.slo_at_risk?'warn':''}>{t.slo_breached + t.slo_at_risk}</strong><span>{t.slo_breached} breached, {t.slo_at_risk} at risk</span></article>
     </div>
 
-    <section className="ov-panel">
-      <div className="ov-heading"><div><p className="eyebrow">Service health · last 24h</p><h2>Targets</h2></div><div className="ov-legend"><span><i className="pass"/>Pass</span><span><i className="mixed"/>Mixed</span><span><i className="fail"/>Fail</span><span><i className="none"/>No runs</span></div></div>
-      {sorted.length === 0 ? <p className="muted">Add a target on the Targets tab to start monitoring.</p> : <div className="ov-health">
-        {sorted.map(target => <button key={target.id} className={`ov-card ${statusClass(target.latest_status)}`} onClick={() => onOpenTarget(target.id)} title={`Open ${target.name}`}>
-          <div className="ov-card-top"><span className={`status-dot ${statusClass(target.latest_status)}`}/><strong>{target.name}</strong>{target.slo && target.slo.state !== 'no_data' && <span className={`ov-slo ${target.slo.state}`}>SLO {target.slo.state.replace('_',' ')}</span>}</div>
-          <small className="ov-host">{target.type.toUpperCase()} · {scenarioLabels[target.id] ?? host(target.base_url)}</small>
-          <div className="ov-strip" aria-label="Hourly results for the last 24 hours">{target.buckets.map(b => <i key={b.at} className={bucketClass(b)} title={`${new Date(b.at).toLocaleString()}: ${b.passed} passed, ${b.failed} failed`}/>)}</div>
-          <div className="ov-card-stats"><span>{target.runs ? pct(target.uptime_percent) : '—'} <small>uptime</small></span><span>{target.runs ? `${target.average_latency_ms} ms` : '—'} <small>avg</small></span><span><small>checked</small> {ago(target.last_checked_at, now)}</span></div>
+    <section className="panel">
+      <div className="section-heading"><h2>Targets</h2><div className="legend"><span><i className="pass"/>Passed</span><span><i className="mixed"/>Some failed</span><span><i className="fail"/>Failed</span><span><i/>No runs</span></div></div>
+      {sorted.length === 0 ? <p className="muted">Add one on the Targets page to start monitoring.</p> : <div className="target-table">
+        {sorted.map(target => <button key={target.id} className="target-row" onClick={() => onOpenTarget(target.id)}>
+          <span className={`status-dot ${statusClass(target.latest_status)}`} role="img" aria-label={statusText(target.latest_status)}/>
+          <span className="target-name"><strong>{target.name}</strong><small>{scenarioLabels[target.id] ?? (host(target.base_url) || typeName(target.type))}</small></span>
+          <span className="strip" role="img" aria-label={`Last 24 hours: ${target.buckets.filter(b=>b.failed).length} hours with failures`}>{target.buckets.map(b => <i key={b.at} className={bucketClass(b)} title={`${new Date(b.at).toLocaleString([], {month:'short',day:'numeric',hour:'numeric'})}: ${b.passed} passed, ${b.failed} failed`}/>)}</span>
+          <span className="figure">{target.runs ? pct(target.uptime_percent) : '–'}<small>uptime</small></span>
+          <span className="figure">{target.runs ? ms(target.average_latency_ms) : '–'}<small>average</small></span>
+          <span className="figure">{ago(target.last_checked_at, now)}<small className={target.slo?.state==='breached'?'bad':target.slo?.state==='at_risk'?'warn':''}>{target.slo && target.slo.state !== 'no_data' ? `SLO ${target.slo.state.replace('_',' ')}` : 'last run'}</small></span>
         </button>)}
       </div>}
     </section>
 
-    <div className="ov-charts">
-      <section className="ov-panel">
-        <div className="ov-heading"><div><p className="eyebrow">Fleet trend · 24h</p><h2>Uptime and latency</h2></div></div>
-        {trends.length === 0 ? <p className="muted">No probe runs in the last 24 hours.</p> : <ResponsiveContainer width="100%" height={220}>
-          <LineChart data={trends}>
-            <CartesianGrid stroke="#1c1f24" strokeDasharray="3 3"/>
-            <XAxis dataKey="at" tickFormatter={v => new Date(v).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})} stroke="#6b7178" fontSize={11}/>
-            <YAxis yAxisId="uptime" domain={[0,100]} width={38} stroke="#6b7178" fontSize={11} tickFormatter={v => `${v}%`}/>
-            <YAxis yAxisId="latency" orientation="right" width={48} stroke="#6b7178" fontSize={11} tickFormatter={v => `${v}ms`}/>
-            <Tooltip contentStyle={{background:'#11141a',border:'1px solid #2a2e35',fontSize:12}} labelFormatter={v => new Date(String(v)).toLocaleString()} formatter={(value, name) => name === 'Uptime' ? `${Number(value).toFixed(2)}%` : `${value} ms`}/>
-            <Line yAxisId="uptime" name="Uptime" type="monotone" dataKey="uptime_percent" stroke="#3fb950" strokeWidth={2} dot={false}/>
-            <Line yAxisId="latency" name="Latency" type="monotone" dataKey="average_latency_ms" stroke="#4c8bf5" strokeWidth={2} dot={false}/>
-          </LineChart>
-        </ResponsiveContainer>}
-      </section>
-      <section className="ov-panel">
-        <div className="ov-heading"><div><p className="eyebrow">Failure layers · 24h</p><h2>Where failures happen</h2></div></div>
-        {layers.every(l => l.failures === 0) ? <p className="muted">No layer failures in the last 24 hours.</p> : <ResponsiveContainer width="100%" height={220}>
-          <BarChart data={layers}>
-            <CartesianGrid stroke="#1c1f24" strokeDasharray="3 3"/>
-            <XAxis dataKey="name" stroke="#6b7178" fontSize={11}/>
-            <YAxis allowDecimals={false} width={32} stroke="#6b7178" fontSize={11}/>
-            <Tooltip cursor={{fill:'#11141a'}} contentStyle={{background:'#11141a',border:'1px solid #2a2e35',fontSize:12}}/>
-            <Bar dataKey="failures" name="Failures" fill="#f85149" radius={[2,2,0,0]}/>
-          </BarChart>
-        </ResponsiveContainer>}
-      </section>
+    <div className="split">
+      <section className="panel"><div className="section-heading"><h2>Uptime and latency</h2><small>Last 24 hours, all targets</small></div><TrendLines data={trends} hours={24}/></section>
+      <section className="panel"><div className="section-heading"><h2>Where failures happen</h2><small>Last 24 hours</small></div><LayerBars layers={layers}/></section>
     </div>
 
-    <section className="ov-panel">
-      <div className="ov-heading"><div><p className="eyebrow">Needs attention</p><h2>Active incidents</h2></div>{active.length > 0 && <button className="ghost compact" onClick={onOpenIncidents}>View all incidents</button>}</div>
-      {active.length === 0 ? <p className="muted">No active incidents.</p> : <ul className="ov-incidents">
-        {active.slice(0,5).map(incident => <li key={incident.id}>
-          <span className={`ov-pill ${incident.status}`}>{incident.status}</span>
-          <button className="ov-link" onClick={() => onOpenTarget(incident.target_id)}>{incident.target_name}</button>
-          <span>{layerNames[incident.failed_layer] ?? `Layer ${incident.failed_layer}`} failing{incident.failure_count && incident.failure_count > 1 ? ` · ${incident.failure_count}×` : ''}</span>
-          <small>{incident.owner ? `Owner: ${incident.owner}` : 'Unassigned'}</small>
+    <section className="panel">
+      <div className="section-heading"><h2>Active incidents</h2>{active.length > 0 && <button className="secondary compact" onClick={onOpenIncidents}>View all incidents</button>}</div>
+      {active.length === 0 ? <p className="muted">Nothing needs attention</p> : <div className="list">
+        {active.slice(0,5).map(incident => <button className="incident-row" key={incident.id} onClick={() => onOpenTarget(incident.target_id)}>
+          <span className={`status incident-state ${incident.status}`}>{statusText(incident.status)}</span>
+          <strong>{incident.target_name}</strong>
+          <span><LayerTrack failed={incident.failed_layer}/>L{incident.failed_layer} {layerNames[incident.failed_layer]}{incident.failure_count && incident.failure_count > 1 ? `, ${incident.failure_count} times` : ''}</span>
+          <small>{incident.owner || 'Nobody on it yet'}</small>
           <small>{ago(incident.last_seen_at || incident.created_at, now)}</small>
-        </li>)}
-      </ul>}
+        </button>)}
+      </div>}
     </section>
   </section>
 }

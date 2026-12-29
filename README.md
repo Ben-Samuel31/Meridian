@@ -146,8 +146,8 @@ Create REST or GraphQL targets, edit their configuration, set an SLO, and choose
 
 - `0` disables recurring probes.
 - The minimum recurring interval is 30 seconds.
-- **Pause scheduled probes** safely stops the scheduler for the selected target.
-- **View all targets** supports multi-select deletion for administrators.
+- **Pause** safely stops the scheduler for the selected target.
+- **Targets → Manage** supports multi-select deletion for administrators.
 
 ### Incidents
 
