@@ -18,10 +18,10 @@ import (
 
 // This file holds targets, probe runs, response baselines and deployments.
 
-const targetColumns = `id,name,base_url,type,schedule_interval_seconds,created_at,(SELECT a.id FROM agents a WHERE a.id=targets.agent_id AND a.revoked_at IS NULL)`
+const targetColumns = `id,name,base_url,type,schedule_interval_seconds,created_at,(SELECT a.id FROM agents a WHERE a.id=targets.agent_id AND a.revoked_at IS NULL),unmonitored_since`
 
 func scanTarget(row pgx.Row, t *probe.Target, extra ...any) error {
-	return row.Scan(append([]any{&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt, &t.AgentID}, extra...)...)
+	return row.Scan(append([]any{&t.ID, &t.Name, &t.BaseURL, &t.Type, &t.ScheduleIntervalSeconds, &t.CreatedAt, &t.AgentID, &t.UnmonitoredSince}, extra...)...)
 }
 
 // CreateTarget inserts a target whose name is unique ignoring case and
@@ -99,18 +99,18 @@ func (s *Store) DeleteTarget(ctx context.Context, id uuid.UUID) (deleted bool, e
 	return true, tx.Commit(ctx)
 }
 
-// SetSchedule updates a target's interval and returns the target and its private agent, if any.
+// SetSchedule updates a target's interval, restarts the wait for results, and returns the target and its private agent, if any.
 func (s *Store) SetSchedule(ctx context.Context, id uuid.UUID, seconds int) (probe.Target, *uuid.UUID, error) {
 	var t probe.Target
 	var agentID *uuid.UUID
-	err := scanTarget(s.pg.QueryRow(ctx, `UPDATE targets SET schedule_interval_seconds=$1 WHERE id=$2 RETURNING `+targetColumns+`,agent_id`, seconds, id), &t, &agentID)
+	err := scanTarget(s.pg.QueryRow(ctx, `UPDATE targets SET schedule_interval_seconds=$1,watched_from=now(),unmonitored_since=CASE WHEN $1>0 THEN unmonitored_since END WHERE id=$2 RETURNING `+targetColumns+`,agent_id`, seconds, id), &t, &agentID)
 	return t, agentID, err
 }
 
 // PauseTarget sets a target's interval to zero.
 func (s *Store) PauseTarget(ctx context.Context, id uuid.UUID) (probe.Target, error) {
 	var t probe.Target
-	err := scanTarget(s.pg.QueryRow(ctx, `UPDATE targets SET schedule_interval_seconds=0 WHERE id=$1 RETURNING `+targetColumns, id), &t)
+	err := scanTarget(s.pg.QueryRow(ctx, `UPDATE targets SET schedule_interval_seconds=0,unmonitored_since=NULL WHERE id=$1 RETURNING `+targetColumns, id), &t)
 	return t, err
 }
 
@@ -168,7 +168,7 @@ func (s *Store) StartRun(ctx context.Context, targetID uuid.UUID, trigger string
 // InsertCompletedRun records a run that finished elsewhere (a private agent).
 func (s *Store) InsertCompletedRun(ctx context.Context, targetID uuid.UUID, trigger string, startedAt, finishedAt time.Time, status string) (uuid.UUID, error) {
 	var id uuid.UUID
-	err := s.pg.QueryRow(ctx, `INSERT INTO probe_runs(target_id,triggered_by,started_at,finished_at,overall_status) VALUES($1,$2,$3,$4,$5) RETURNING id`, targetID, trigger, startedAt, finishedAt, status).Scan(&id)
+	err := s.pg.QueryRow(ctx, `WITH heard AS (UPDATE targets SET last_result_at=now() WHERE id=$1) INSERT INTO probe_runs(target_id,triggered_by,started_at,finished_at,overall_status) VALUES($1,$2,$3,$4,$5) RETURNING id`, targetID, trigger, startedAt, finishedAt, status).Scan(&id)
 	return id, err
 }
 
@@ -202,6 +202,11 @@ RETURNING id`, in.TargetID, "agent:"+in.AgentID.String(), in.StartedAt, in.Finis
 	}
 	for _, r := range results {
 		if err = saveResult(ctx, tx, id, r); err != nil {
+			return uuid.Nil, false, err
+		}
+	}
+	if in.Outcome != probe.StatusError {
+		if _, err = tx.Exec(ctx, `UPDATE targets SET last_result_at=now() WHERE id=$1`, in.TargetID); err != nil {
 			return uuid.Nil, false, err
 		}
 	}

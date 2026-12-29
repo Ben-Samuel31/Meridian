@@ -22,6 +22,9 @@ type fakeStore struct {
 	askedCount int
 	deliveries chan Delivery
 	updated    map[uuid.UUID]string
+	changes    []MonitoringChange
+	changesErr error
+	upSince    time.Time
 }
 
 func (f *fakeStore) RulesForFailure(_ context.Context, target uuid.UUID, count int) ([]Rule, error) {

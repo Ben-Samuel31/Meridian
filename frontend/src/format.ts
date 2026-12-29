@@ -15,4 +15,4 @@ export const every = (seconds:number) => {
   return n === 1 && unit !== 'sec' ? `Every ${unit === 'min' ? 'minute' : unit}` : `Every ${n} ${unit}${n > 1 && size >= 3600 ? 's' : ''}`
 }
 export const typeName = (type:string) => ({ rest:'REST', graphql:'GraphQL', centralwatch:'CentralWatch scenario' })[type] ?? type
-export const statusText = (status:string) => ({ pass:'Passed', fail:'Failed', skip:'Skipped', error:'Not run', running:'Running', unknown:'No result' })[status] ?? status.replace(/_/g,' ').replace(/^./, c => c.toUpperCase())
+export const statusText = (status:string) => ({ pass:'Passed', fail:'Failed', skip:'Skipped', error:'Not run', running:'Running', unknown:'No result', unmonitored:'Not monitored' })[status] ?? status.replace(/_/g,' ').replace(/^./, c => c.toUpperCase())

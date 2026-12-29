@@ -41,6 +41,10 @@ type Store interface {
 	// PlaintextWebhookRules returns rules whose webhook is not yet encrypted.
 	PlaintextWebhookRules(ctx context.Context) ([]Rule, error)
 	SetRuleWebhook(ctx context.Context, id uuid.UUID, webhook string) error
+	// MonitoringChanges marks the targets whose agent stopped or resumed sending
+	// results at now, and returns each change once per enabled rule. upSince is
+	// since when the server could receive results.
+	MonitoringChanges(ctx context.Context, now, upSince time.Time) ([]MonitoringChange, error)
 }
 
 // Dispatcher sends alerts for incidents.
@@ -83,7 +87,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, incidentID, targetID uuid.UUI
 			"themeColor": "E85D75", "title": "Meridian API alert",
 			"sections": []map[string]any{{"facts": []map[string]any{{"name": "Rule", "value": rule.Name}, {"name": "Consecutive failures", "value": strconv.Itoa(failureCount)}, {"name": "Incident", "value": incidentID.String()}}}},
 		})
-		go d.deliverWebhook(context.Background(), rule.ID, &incidentID, webhook, body)
+		go d.deliverWebhook(context.Background(), []uuid.UUID{rule.ID}, &incidentID, webhook, body)
 		if rule.EmailTo != nil && strings.TrimSpace(*rule.EmailTo) != "" {
 			go d.deliverEmail(context.Background(), rule.ID, &incidentID, rule.Name, failureCount, *rule.EmailTo)
 		}
@@ -107,8 +111,7 @@ func (d *Dispatcher) SendTest(ctx context.Context, ruleID uuid.UUID) error {
 		return ErrWebhookUnavailable
 	}
 	message := "Meridian test alert: " + rule.Name + ". Delivery configuration is being checked."
-	body, _ := json.Marshal(map[string]any{"text": message, "@type": "MessageCard", "@context": "https://schema.org/extensions", "summary": message, "themeColor": "3B82F6", "title": "Meridian test alert"})
-	go d.deliverWebhook(context.Background(), ruleID, nil, webhook, body)
+	go d.deliverWebhook(context.Background(), []uuid.UUID{ruleID}, nil, webhook, card("Meridian test alert", message, "3B82F6"))
 	if rule.EmailTo != nil && strings.TrimSpace(*rule.EmailTo) != "" {
 		go d.deliverEmail(context.Background(), ruleID, nil, rule.Name, 0, *rule.EmailTo)
 	}
@@ -134,12 +137,15 @@ func (d *Dispatcher) EncryptPlaintextWebhooks(ctx context.Context) error {
 	return nil
 }
 
-func (d *Dispatcher) record(ctx context.Context, ruleID uuid.UUID, incidentID *uuid.UUID, channel, status string, attempt, responseStatus int, message string) {
-	d.store.RecordDelivery(ctx, Delivery{RuleID: ruleID, IncidentID: incidentID, Channel: channel, Status: status, Attempt: attempt, ResponseStatus: responseStatus, Message: message})
+// record adds the attempt to the history of every rule the message was for.
+func (d *Dispatcher) record(ctx context.Context, rules []uuid.UUID, incidentID *uuid.UUID, channel, status string, attempt, responseStatus int, message string) {
+	for _, rule := range rules {
+		d.store.RecordDelivery(ctx, Delivery{RuleID: rule, IncidentID: incidentID, Channel: channel, Status: status, Attempt: attempt, ResponseStatus: responseStatus, Message: message})
+	}
 }
 
 // deliverWebhook POSTs body, retrying non-2xx responses and errors.
-func (d *Dispatcher) deliverWebhook(ctx context.Context, ruleID uuid.UUID, incidentID *uuid.UUID, webhook string, body []byte) {
+func (d *Dispatcher) deliverWebhook(ctx context.Context, rules []uuid.UUID, incidentID *uuid.UUID, webhook string, body []byte) {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhook, strings.NewReader(string(body)))
 		if err == nil {
@@ -151,16 +157,16 @@ func (d *Dispatcher) deliverWebhook(ctx context.Context, ruleID uuid.UUID, incid
 				status = resp.StatusCode
 				resp.Body.Close()
 				if status >= 200 && status < 300 {
-					d.record(ctx, ruleID, incidentID, "webhook", "sent", attempt, status, "")
+					d.record(ctx, rules, incidentID, "webhook", "sent", attempt, status, "")
 					return
 				}
 				if err == nil {
 					err = fmt.Errorf("webhook returned HTTP %d", status)
 				}
 			}
-			d.record(ctx, ruleID, incidentID, "webhook", "failed", attempt, status, fmt.Sprint(err))
+			d.record(ctx, rules, incidentID, "webhook", "failed", attempt, status, fmt.Sprint(err))
 		} else {
-			d.record(ctx, ruleID, incidentID, "webhook", "failed", attempt, 0, err.Error())
+			d.record(ctx, rules, incidentID, "webhook", "failed", attempt, 0, err.Error())
 		}
 		if attempt < maxAttempts {
 			d.sleep(time.Duration(attempt*2) * time.Second)
@@ -168,29 +174,34 @@ func (d *Dispatcher) deliverWebhook(ctx context.Context, ruleID uuid.UUID, incid
 	}
 }
 
-// deliverEmail sends the alert email, retrying failures. A missing SMTP
-// configuration is recorded once and not retried.
+// deliverEmail sends the email of an incident or a test.
 func (d *Dispatcher) deliverEmail(ctx context.Context, ruleID uuid.UUID, incidentID *uuid.UUID, rule string, count int, recipients string) {
+	incidentText := "test delivery"
+	if incidentID != nil {
+		incidentText = incidentID.String()
+	}
+	body := fmt.Sprintf("%s has failed %d consecutive times. Incident: %s\r\n", rule, count, incidentText)
+	d.sendEmail(ctx, []uuid.UUID{ruleID}, incidentID, "Meridian API alert: "+rule, body, recipients)
+}
+
+// sendEmail sends one email, retrying failures. A missing SMTP configuration is
+// recorded once and not retried.
+func (d *Dispatcher) sendEmail(ctx context.Context, rules []uuid.UUID, incidentID *uuid.UUID, subject, body, recipients string) {
 	if !d.mailer.Configured() {
-		d.record(ctx, ruleID, incidentID, "email", "failed", 1, 0, ErrSMTPNotConfigured.Error())
+		d.record(ctx, rules, incidentID, "email", "failed", 1, 0, ErrSMTPNotConfigured.Error())
 		return
 	}
 	to := strings.Split(recipients, ",")
 	for i := range to {
 		to[i] = strings.TrimSpace(to[i])
 	}
-	incidentText := "test delivery"
-	if incidentID != nil {
-		incidentText = incidentID.String()
-	}
-	body := fmt.Sprintf("%s has failed %d consecutive times. Incident: %s\r\n", rule, count, incidentText)
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		err := d.mailer.Send(to, "Meridian API alert: "+rule, body)
+		err := d.mailer.Send(to, subject, body)
 		if err == nil {
-			d.record(ctx, ruleID, incidentID, "email", "sent", attempt, 0, "")
+			d.record(ctx, rules, incidentID, "email", "sent", attempt, 0, "")
 			return
 		}
-		d.record(ctx, ruleID, incidentID, "email", "failed", attempt, 0, err.Error())
+		d.record(ctx, rules, incidentID, "email", "failed", attempt, 0, err.Error())
 		if attempt < maxAttempts {
 			d.sleep(time.Duration(attempt*2) * time.Second)
 		}

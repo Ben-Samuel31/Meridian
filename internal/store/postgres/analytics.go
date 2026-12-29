@@ -37,14 +37,14 @@ func (s *Store) WindowStats(ctx context.Context, hours int) ([]store.TargetWindo
 	return out, rows.Err()
 }
 
-// TargetSummaries returns every target's type and base URL by ID. Errors
+// TargetSummaries returns every target's type, base URL and monitoring state by ID. Errors
 // yield an empty map, so the overview still renders.
 func (s *Store) TargetSummaries(ctx context.Context) map[uuid.UUID]probe.Target {
 	out := map[uuid.UUID]probe.Target{}
-	if rows, err := s.pg.Query(ctx, `SELECT id,type,base_url FROM targets`); err == nil {
+	if rows, err := s.pg.Query(ctx, `SELECT id,type,base_url,unmonitored_since FROM targets`); err == nil {
 		for rows.Next() {
 			var t probe.Target
-			if rows.Scan(&t.ID, &t.Type, &t.BaseURL) == nil {
+			if rows.Scan(&t.ID, &t.Type, &t.BaseURL, &t.UnmonitoredSince) == nil {
 				out[t.ID] = t
 			}
 		}

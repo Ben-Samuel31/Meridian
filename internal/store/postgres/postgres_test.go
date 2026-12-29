@@ -61,6 +61,13 @@ func newTarget(t *testing.T, s *Store, name string) probe.Target {
 	return must(s.CreateTarget(context.Background(), name, "https://example.com", "rest"))
 }
 
+// oldTarget adds a target to a database that is not fully migrated.
+func oldTarget(t *testing.T, s *Store, name string) (target probe.Target) {
+	t.Helper()
+	check(t, s.pg.QueryRow(context.Background(), `INSERT INTO targets(name,base_url,type) VALUES($1,'https://example.com','rest') RETURNING id`, name).Scan(&target.ID))
+	return target
+}
+
 func newUser(t *testing.T, s *Store, email, role string) uuid.UUID {
 	t.Helper()
 	return must(s.CreateUser(context.Background(), email, "hash", role))
@@ -638,7 +645,7 @@ func TestMigrationMergesDuplicateIncidents(t *testing.T) {
 		_, err := s.pg.Exec(ctx, string(must(migrations.ReadFile("migrations/"+name))))
 		check(t, err)
 	}
-	tg := newTarget(t, s, "api")
+	tg := oldTarget(t, s, "api")
 	insert := func(status string, layer int, age time.Duration) uuid.UUID {
 		t.Helper()
 		run := must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
@@ -1038,7 +1045,7 @@ func TestMigrationAddsCausesToExistingIncidents(t *testing.T) {
 	check(t, err)
 	_, err = s.pg.Exec(ctx, string(initial))
 	check(t, err)
-	tg := newTarget(t, s, "legacy")
+	tg := oldTarget(t, s, "legacy")
 	run := must(s.StartRun(ctx, tg.ID, "manual", time.Now()))
 	_, err = s.pg.Exec(ctx, `INSERT INTO incidents(target_id,run_id,failed_layer,attributed_to) VALUES($1,$2,3,'contract')`, tg.ID, run)
 	check(t, err)

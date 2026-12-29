@@ -285,6 +285,16 @@ Each rule can send to:
 
 Meridian encrypts webhook URLs before storing them. The dashboard displays only a safe host hint after saving; the complete URL is never returned.
 
+### When an agent stops
+
+A private agent or CentralWatch can only check your API while it runs. When a scheduled target gets no pass or fail from its agent for three intervals, and at least five minutes, Meridian marks it **Not monitored** on the dashboard and sends one alert. It sends another when results return.
+
+- This covers a machine that is off, a revoked agent, and an agent that is connected but cannot run the check, for example because a scenario was renamed. The message says which of the two it is.
+- It goes to every enabled rule of the target, whatever its failure threshold. Targets of one agent that share a webhook or recipient list come in one message.
+- Pausing, unassigning or unscheduling a target sends nothing.
+- It is not an incident and does not count towards uptime. An open incident stays open.
+- Time when Meridian itself was down does not count, so waiting starts again when it starts. If Meridian is down, nobody is told: watch Meridian from another place.
+
 ### Test an alert
 
 1. Create and save an alert rule.
@@ -401,7 +411,7 @@ A **CentralWatch scenario** target is a check that only a CentralWatch agent on 
 2. Assign the target to an agent in **Administration → Agents**. `meridian-agent` runs REST and GraphQL targets; a CentralWatch agent runs only CentralWatch scenarios.
 3. Set a recurring interval.
 
-An agent receives these targets only when it asks for them with `GET /agent/v1/assignments?types=centralwatch`; `meridian-agent` never receives them. A stopped CentralWatch agent raises no alert.
+An agent receives these targets only when it asks for them with `GET /agent/v1/assignments?types=centralwatch`; `meridian-agent` never receives them. When results stop, Meridian [tells you](#when-an-agent-stops).
 
 The agent reports each run to `POST /agent/v1/scenario-runs` with its key in `X-Meridian-Agent-Key`:
 
@@ -624,6 +634,10 @@ docker compose up --build
 ### Alert test shows failed delivery
 
 Open **History** after a few seconds. Check the recorded error, webhook URL, firewall/proxy access, SMTP configuration, and recipient address.
+
+### A target shows Not monitored
+
+Its agent has sent no pass or fail for a while. Check **Administration → Agents** for when the agent last connected. If that is recent, open the target: the last run says why the agent could not run it.
 
 ### A private agent connects but does not run probes
 

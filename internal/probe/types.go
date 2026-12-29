@@ -33,6 +33,9 @@ type Target struct {
 	CreatedAt               time.Time `json:"created_at"`
 	// AgentID is the assigned agent, omitted once that agent is revoked.
 	AgentID *uuid.UUID `json:"agent_id,omitempty"`
+	// UnmonitoredSince is the last sign of life when the agent has stopped
+	// sending results.
+	UnmonitoredSince *time.Time `json:"unmonitored_since,omitempty"`
 }
 
 // Config is a target's probe configuration. It is stored in MongoDB, so it
